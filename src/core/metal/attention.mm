@@ -1,0 +1,301 @@
+// FLASH_ATTN_EXT on the Neural Accelerators with nnc's quantized attention
+// (NAInt8Attention of libccv/nnc, third_party/nnc-kernels): Q, K and V are
+// quantized to INT8 (Q per 16 rows, K and V per 64 rows and head, Q and K
+// rotated with a Hadamard matrix per head, as Draw Things runs Qwen Image),
+// so results differ from ggml's FP16 kernel by the quantization error.
+// SD_METAL_NNC_ATTENTION=0 disables the override, =qk quantizes only Q and K
+// and keeps softmax(QK) and V in FP16 (ccv's quantize_pv off, slower, closer
+// to ggml's result). ggml's kernel stays for every node
+// the override does not take (shape, type, sinks, ALiBi, soft-capping,
+// per-head masks, sequences below the preference threshold).
+#include "core/ggml_extensions.h"
+#include "ggml-ext-metal.h"
+#include "int8_source.h"
+#include "nnc_kernels.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace sd_metal_attention {
+
+    struct Kernels {
+        id<MTLComputePipelineState> gather_f32_f16 = nil;
+        id<MTLComputePipelineState> gather_f16_f16 = nil;
+        id<MTLComputePipelineState> gather_f16_f32 = nil;
+        ggml_ext_metal_buffer_fn buffer            = nullptr;
+        ggml_ext_metal_submit_fn submit            = nullptr;
+        nnck_context* nnc                          = nullptr;
+        bool quantize_pv                           = true;
+
+        ~Kernels() {
+            [gather_f32_f16 release];
+            [gather_f16_f16 release];
+            [gather_f16_f32 release];
+            if (nnc)
+                nnck_context_destroy(nnc);
+        }
+    };
+
+    struct GatherParams {
+        uint32_t ne0, ne1, ne2, ne3;
+        uint64_t nb0, nb1, nb2, nb3;
+    };
+
+    static float param(const ggml_tensor* node, int index) {
+        float value;
+        std::memcpy(&value, reinterpret_cast<const char*>(node->op_params) + index * sizeof(value), sizeof(value));
+        return value;
+    }
+
+    static size_t aligned(size_t bytes) {
+        return (bytes + 255) / 256 * 256;
+    }
+
+    // Whether t holds [batch][rows][heads][D] in FP16 already (ggml order
+    // [D, rows, heads, batch] with rows outermost after the head).
+    static bool row_major_f16(const ggml_tensor* t, int64_t rows_dim) {
+        if (t->type != GGML_TYPE_F16 || t->nb[0] != 2)
+            return false;
+        const int64_t heads_dim = rows_dim == 1 ? 2 : 1;
+        return size_t(t->nb[heads_dim]) == size_t(t->ne[0]) * 2 &&
+               size_t(t->nb[rows_dim]) == size_t(t->ne[0]) * t->ne[heads_dim] * 2 &&
+               size_t(t->nb[3]) == size_t(t->ne[0]) * t->ne[1] * t->ne[2] * 2;
+    }
+
+    struct Shape {
+        nnck_attention_params params = {};
+        const ggml_tensor *q, *k, *v, *mask;
+        bool stage_k, stage_v, stage_mask;
+        size_t q16, k16, v16, o16, m16, nnc;  // workspace offsets
+        size_t nnc_bytes, total;
+    };
+
+    static bool describe(const Kernels* kernels, const ggml_tensor* node, Shape* s) {
+        if (!kernels->nnc || node->op != GGML_OP_FLASH_ATTN_EXT)
+            return false;
+        const auto *q = node->src[0], *k = node->src[1], *v = node->src[2], *mask = node->src[3];
+        auto io_type  = [](const ggml_tensor* t) { return t && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16); };
+        if (!io_type(q) || !io_type(k) || !io_type(v) || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
+            node->src[4] || node->src[5] || param(node, 1) != 0.0f || param(node, 2) != 0.0f ||
+            q->nb[0] != ggml_type_size(q->type) || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type) ||
+            k->ne[0] != q->ne[0] || v->ne[0] != q->ne[0] || !ggml_are_same_shape(k, v) ||
+            q->ne[3] != k->ne[3] || k->ne[2] < 1 || q->ne[2] % k->ne[2] ||
+            q->ne[1] > INT_MAX || k->ne[1] > INT_MAX || q->ne[3] > 65535)
+            return false;
+        // ggml's mask: F16 [n_kv, >= n_q, heads or 1, batch or 1], additive.
+        // nnc takes one mask per batch, shared by all heads.
+        if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 ||
+                     (mask->ne[3] != 1 && mask->ne[3] != q->ne[3]) || mask->nb[0] != 2))
+            return false;
+        auto& p        = s->params;
+        p.R            = uint32_t(q->ne[1]);
+        p.C            = uint32_t(k->ne[1]);
+        p.D            = uint32_t(q->ne[0]);
+        p.Hq           = uint32_t(q->ne[2]);
+        p.Hk           = uint32_t(k->ne[2]);
+        p.batch        = uint32_t(q->ne[3]);
+        p.scale        = param(node, 0);
+        p.io           = NNCK_IO_FP16;
+        p.masked       = mask != nullptr;
+        p.hadamard     = p.D >= 8 && p.D <= 256 && p.D % 8 == 0;
+        p.quantize_pv  = kernels->quantize_pv ? 1 : 0;
+        p.mask_batches = mask ? uint32_t(mask->ne[3]) : 0;
+        s->q = q, s->k = k, s->v = v, s->mask = mask;
+        s->nnc_bytes = nnck_attention_scratch_bytes(kernels->nnc, &p);
+        if (!s->nnc_bytes)
+            return false;
+        s->stage_k    = !row_major_f16(k, 1);
+        s->stage_v    = !row_major_f16(v, 1);
+        s->stage_mask = mask && !(mask->ne[1] == q->ne[1] && size_t(mask->nb[1]) == size_t(mask->ne[0]) * 2 &&
+                                  size_t(mask->nb[3]) == size_t(mask->ne[0]) * mask->ne[1] * 2);
+        const size_t q_bytes = size_t(p.batch) * p.R * p.Hq * p.D * 2, kv_bytes = size_t(p.batch) * p.C * p.Hk * p.D * 2;
+        size_t offset        = 0;
+        auto reserve         = [&](size_t bytes) { const size_t at = offset; offset += aligned(bytes); return at; };
+        s->q16   = reserve(q_bytes);
+        s->k16   = s->stage_k ? reserve(kv_bytes) : 0;
+        s->v16   = s->stage_v ? reserve(kv_bytes) : 0;
+        s->o16   = reserve(q_bytes);
+        s->m16   = s->stage_mask ? reserve(size_t(p.mask_batches) * p.R * p.C * 2) : 0;
+        s->nnc   = reserve(s->nnc_bytes);
+        s->total = offset;
+        return true;
+    }
+
+    static bool supports(ggml_backend_dev_t, const ggml_tensor* node, void* user_data) {
+        Shape s;
+        return describe(static_cast<Kernels*>(user_data), node, &s);
+    }
+
+    // INT8 attention pays off and stays within the image model's tolerance on
+    // long sequences: the DiT's image tokens (1024 from 512x512 up). Shorter
+    // sequences (text encoders, prompts) keep ggml's FP16 kernel, where the
+    // effect of INT8 attention is unmeasured. Own threshold, 2026-11-28.
+    static bool preferred(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+        return node->src[0]->ne[1] >= 1024 && node->src[1]->ne[1] >= 1024;
+    }
+
+    static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void* user_data) {
+        Shape s;
+        if (!describe(static_cast<Kernels*>(user_data), nodes[0], &s))
+            return GGML_STATUS_FAILED;
+        *bytes = s.total;
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static bool bind_tensor(Kernels* kernels, const ggml_tensor* tensor, ggml_ext_metal_buffer& result) {
+        auto buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+        if (!buffer || !tensor->data)
+            return false;
+        const size_t offset = uintptr_t(tensor->data) - uintptr_t(ggml_backend_buffer_get_base(buffer));
+        // A view's extent: from its first byte to its last element.
+        size_t extent = ggml_type_size(tensor->type);
+        for (int i = 0; i < GGML_MAX_DIMS; ++i)
+            extent += size_t(tensor->ne[i] - 1) * tensor->nb[i];
+        return kernels->buffer(buffer, offset, extent, &result);
+    }
+
+    struct Execution {
+        const ggml_ext_execution_context* context;
+        ggml_tensor* node;
+        Kernels* kernels;
+    };
+
+    static void gather(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> pipeline, const ggml_ext_metal_buffer& src,
+                       const ggml_ext_metal_buffer& dst, const GatherParams& p) {
+        const uint64_t total = uint64_t(p.ne0) * p.ne1 * p.ne2 * p.ne3;
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:(id<MTLBuffer>)src.buffer offset:src.offset atIndex:0];
+        [encoder setBuffer:(id<MTLBuffer>)dst.buffer offset:dst.offset atIndex:1];
+        [encoder setBytes:&p length:sizeof(p) atIndex:2];
+        [encoder dispatchThreads:MTLSizeMake(total, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // ggml order [D, rows, heads, batch] -> [batch][rows][heads][D].
+    static GatherParams rows_before_heads(const ggml_tensor* t, int64_t rows) {
+        return {uint32_t(t->ne[0]), uint32_t(rows), uint32_t(t->ne[2]), uint32_t(t->ne[3]),
+                uint64_t(t->nb[0]), uint64_t(t->nb[1]), uint64_t(t->nb[2]), uint64_t(t->nb[3])};
+    }
+
+    static ggml_status encode(void* command_buffer, void* user_data) {
+        auto& e       = *static_cast<Execution*>(user_data);
+        auto* kernels = e.kernels;
+        Shape s;
+        if (!describe(kernels, e.node, &s))
+            return GGML_STATUS_FAILED;
+        ggml_ext_metal_buffer q, k, v, mask, dst, workspace;
+        if (!bind_tensor(kernels, s.q, q) || !bind_tensor(kernels, s.k, k) || !bind_tensor(kernels, s.v, v) ||
+            !bind_tensor(kernels, e.node, dst) || (s.mask && !bind_tensor(kernels, s.mask, mask)) ||
+            !e.context->workspace || !kernels->buffer(e.context->workspace, 0, s.total, &workspace))
+            return GGML_STATUS_FAILED;
+        auto at = [&](size_t offset) {
+            ggml_ext_metal_buffer b = workspace;
+            b.offset += offset;
+            return b;
+        };
+        const auto& p = s.params;
+        id<MTLCommandBuffer> command          = (id<MTLCommandBuffer>)command_buffer;
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        auto f16_from = [&](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 ? kernels->gather_f32_f16 : kernels->gather_f16_f16; };
+        gather(encoder, f16_from(s.q), q, at(s.q16), rows_before_heads(s.q, s.q->ne[1]));
+        if (s.stage_k)
+            gather(encoder, f16_from(s.k), k, at(s.k16), rows_before_heads(s.k, s.k->ne[1]));
+        if (s.stage_v)
+            gather(encoder, f16_from(s.v), v, at(s.v16), rows_before_heads(s.v, s.v->ne[1]));
+        if (s.stage_mask)
+            gather(encoder, kernels->gather_f16_f16, mask, at(s.m16), rows_before_heads(s.mask, s.q->ne[1]));
+        [encoder endEncoding];
+
+        auto nnc_buffer = [](const ggml_ext_metal_buffer& b) { return nnck_buffer{b.buffer, b.offset}; };
+        const nnck_buffer nq = nnc_buffer(at(s.q16)), nk = nnc_buffer(s.stage_k ? at(s.k16) : k),
+                          nv = nnc_buffer(s.stage_v ? at(s.v16) : v), no = nnc_buffer(at(s.o16)),
+                          nm = nnc_buffer(s.stage_mask ? at(s.m16) : mask), scratch = nnc_buffer(at(s.nnc));
+        if (!nnck_attention_encode(kernels->nnc, &p, command_buffer, &nq, &nk, &nv, &no, s.mask ? &nm : nullptr, &scratch, s.nnc_bytes)) {
+            // The staging work already encoded only writes the workspace.
+            NSLog(@"sd.cpp Metal nnc attention failed: %s", nnck_context_last_error(kernels->nnc));
+            return GGML_STATUS_FAILED;
+        }
+
+        // O: [batch][R][Hq][D] in FP16 -> dst F32, same element order.
+        encoder                  = [command computeCommandEncoder];
+        const GatherParams flat  = {uint32_t(ggml_nelements(e.node)), 1, 1, 1, 2, 0, 0, 0};
+        gather(encoder, kernels->gather_f16_f32, at(s.o16), dst, flat);
+        [encoder endEncoding];
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static ggml_status execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int, void*, void* user_data) {
+        Execution e = {context, nodes[0], static_cast<Kernels*>(user_data)};
+        return e.kernels->submit(context->backend, encode, &e);
+    }
+
+}  // namespace sd_metal_attention
+
+void sd_ggml_register_metal_attention(ggml_backend_dev_t device) {
+    using namespace sd_metal_attention;
+    const char* off = std::getenv("SD_METAL_NNC_ATTENTION");
+    if (off && std::strcmp(off, "0") == 0)
+        return;
+    auto reg        = ggml_backend_dev_backend_reg(device);
+    auto get_device = reinterpret_cast<ggml_ext_metal_device_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_device_v1"));
+    auto get_buffer = reinterpret_cast<ggml_ext_metal_buffer_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_buffer_v1"));
+    auto submit     = reinterpret_cast<ggml_ext_metal_submit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_submit_v1"));
+    if (!get_device || !get_buffer || !submit)
+        return;
+    @autoreleasepool {
+        id<MTLDevice> metal = (id<MTLDevice>)get_device(device);
+        if (!metal)
+            return;
+        auto kernels    = std::make_unique<Kernels>();
+        kernels->buffer = get_buffer;
+        kernels->submit = submit;
+        kernels->quantize_pv = !(off && std::strcmp(off, "qk") == 0);
+        kernels->nnc         = nnck_context_create(metal);
+        if (!kernels->nnc)
+            return;  // no Neural Accelerators
+        MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+        NSError* error             = nil;
+        id<MTLLibrary> library     = [metal newLibraryWithSource:[NSString stringWithUTF8String:sd_metal_attention_source] options:options error:&error];
+        [options release];
+        if (!library) {
+            NSLog(@"sd.cpp Metal nnc attention: staging kernels failed to compile: %@", error);
+            return;
+        }
+        auto pipeline = [&](NSString* name) {
+            id<MTLFunction> function           = [library newFunctionWithName:name];
+            id<MTLComputePipelineState> result = function ? [metal newComputePipelineStateWithFunction:function error:&error] : nil;
+            [function release];
+            return result;
+        };
+        kernels->gather_f32_f16 = pipeline(@"sd_attn_gather_f32_f16");
+        kernels->gather_f16_f16 = pipeline(@"sd_attn_gather_f16_f16");
+        kernels->gather_f16_f32 = pipeline(@"sd_attn_gather_f16_f32");
+        [library release];
+        if (!kernels->gather_f32_f16 || !kernels->gather_f16_f16 || !kernels->gather_f16_f32 ||
+            kernels->gather_f32_f16.maxTotalThreadsPerThreadgroup < 256) {
+            NSLog(@"sd.cpp Metal nnc attention: staging pipelines unavailable: %@", error);
+            return;
+        }
+        NSLog(@"sd.cpp Metal attention: using nnc INT8 attention on the Neural Accelerators for FLASH_ATTN_EXT (%s)",
+              kernels->quantize_pv ? "Q, K, P and V in INT8" : "Q and K in INT8, P and V in FP16");
+        ggml_ext_kernel_desc desc = {};
+        desc.abi_version          = GGML_EXT_ABI_VERSION;
+        desc.name                 = "sd.nnc_int8_attention.metal.v1";
+        desc.op                   = GGML_OP_FLASH_ATTN_EXT;
+        desc.priority             = 200;
+        desc.supports             = supports;
+        desc.preferred            = preferred;
+        desc.prepare              = prepare;
+        desc.destroy              = [](void*, void*) {};
+        desc.execute              = execute;
+        desc.user_data            = kernels.get();
+        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        static std::vector<std::unique_ptr<Kernels>> registrations;
+        registrations.push_back(std::move(kernels));
+    }
+}

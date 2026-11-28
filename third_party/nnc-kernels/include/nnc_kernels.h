@@ -86,6 +86,43 @@ size_t nnck_int8_matmul_scratch_bytes(const nnck_int8_matmul_params* params);
 // nnck_int8_matmul_plan.quantize), for activations shared by several matmuls.
 int nnck_int8_quantize_get(nnck_context* context, uint32_t M, uint32_t K, uint32_t io, uint8_t hadamard256, nnck_dispatch* dispatch);
 
+// Message of the last refusal or pipeline failure of the context (empty if
+// none). Generator preconditions and Metal compile errors never abort the
+// process; the call that hit them returns 0 and later calls for the same
+// shape are refused at once.
+const char* nnck_context_last_error(const nnck_context* context);
+
+typedef struct {
+    void* buffer;  // id<MTLBuffer>
+    size_t offset;
+} nnck_buffer;
+
+// Quantized scaled dot-product attention on the Neural Accelerators (ccv's
+// NAInt8Attention, forward, not causal). Q is quantized per 16 rows and head,
+// K and V per 64 rows and head; softmax(scale * Q K^T + mask) V.
+// Layouts (row-major): Q and O [batch][R][Hq][D], K and V [batch][C][Hk][D],
+// mask [mask_batches][R][C] (additive, values <= -FLT_MAX / 2 count as
+// masked), all in the io precision.
+typedef struct {
+    uint32_t R, C, D, Hq, Hk, batch;
+    float scale;
+    uint32_t io;  // enum nnck_io
+    uint8_t masked;
+    uint8_t hadamard;     // rotate Q and K per head (Draw Things' Qwen Image setting)
+    uint8_t quantize_pv;  // quantize softmax(QK) and V as well
+    uint32_t mask_batches;
+} nnck_attention_params;
+
+// Workspace the encode call needs, without creating pipelines; 0 if refused.
+size_t nnck_attention_scratch_bytes(const nnck_context* context, const nnck_attention_params* params);
+
+// Encodes the attention into command_buffer (id<MTLCommandBuffer>) as one
+// compute encoder. Returns 1, or 0 without encoding anything (reason in
+// nnck_context_last_error). mask may be NULL unless params->masked.
+int nnck_attention_encode(nnck_context* context, const nnck_attention_params* params, void* command_buffer,
+                          const nnck_buffer* q, const nnck_buffer* k, const nnck_buffer* v, const nnck_buffer* o,
+                          const nnck_buffer* mask, const nnck_buffer* scratch, size_t scratch_bytes);
+
 #ifdef __cplusplus
 }
 #endif

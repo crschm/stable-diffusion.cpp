@@ -14,7 +14,7 @@ set(NNCK_MFA "${CMAKE_CURRENT_SOURCE_DIR}/lib/nnc/mfa")
 add_library(nnc_kernels STATIC
     src/nnc_kernels.cpp
     ${NNCK_MFA}/Metal.cpp
-    ${NNCK_MFA}/ccv_nnc_mfa_error.cpp
+    src/nnc_error.cpp
     ${NNCK_MFA}/kernels/CodeWriter.cpp
     ${NNCK_MFA}/kernels/NAInt8MatMulDescriptor.cpp
     ${NNCK_MFA}/kernels/NAInt8MatMulKernelDescriptor.cpp
