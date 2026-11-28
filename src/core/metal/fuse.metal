@@ -57,3 +57,112 @@ kernel void sd_gated_residual(device const float4* h [[buffer(0)]],
     const float4 m = h[i] * gate[i % p.x];
     dst[i]         = residual[i] + m;
 }
+
+// SWIGLU -> quantize_i8_convrot(256): the activation of the INT8 MLP output
+// projection computed, rotated and quantized in one pass, without the F32
+// SWIGLU tensor. The SWIGLU arithmetic is ggml's kernel_swiglu (silu of the
+// first half times the second half); rotation, row scale and rounding are
+// nnc's quantize_activation with hadamard256 (NAInt8MatMulKernel.cpp), whose
+// packed layout int8.mm reads: row-major INT8 rows, then one F32 scale per row
+// at scale_offset. This library compiles with default (fast) math, as ggml's
+// and nnc's do. One threadgroup of 256 threads per row.
+constant uint SWQ_K [[function_constant(0)]];
+
+struct SwigluQuantParams {
+    ulong src_row;      // bytes between rows of the gate/up tensor
+    ulong scale_offset; // bytes from the packed base to the first row scale
+    uint rows;
+};
+
+kernel void sd_swiglu_quantize_h256(device const char* src [[buffer(0)]],
+                                    device char* dst [[buffer(1)]],
+                                    constant SwigluQuantParams& p [[buffer(2)]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    ushort sgid [[simdgroup_index_in_threadgroup]],
+                                    ushort lane_id [[thread_index_in_simdgroup]],
+                                    uint3 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup float scratch[8];
+    const uint row = tgid.x;
+    if (row >= p.rows)
+        return;
+    device const float* gate = (device const float*)(src + ulong(row) * p.src_row);
+    device const float* up   = gate + SWQ_K;
+    float local_max          = 0.0f;
+    const uint groups_per_simd = (SWQ_K / 256 + 8 - 1) / 8;
+    float4 rotated[64];
+    #pragma clang loop unroll(full)
+    for (uint g = 0; g < groups_per_simd; ++g) {
+        const uint group = g * 8 + sgid;
+        float4 x[2];
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 2; ++j) {
+            const uint k = group * 256 + j * 128 + lane_id * 4;
+            float4 v = float4(0);
+            if (group < SWQ_K / 256) {
+                float s[4];
+                for (uint e = 0; e < 4; ++e) {
+                    const float x0   = gate[k + e];
+                    const float x1   = up[k + e];
+                    const float silu = x0 / (1.0f + exp(-x0));
+                    s[e]             = silu * x1;
+                }
+                v = float4(s[0], s[1], s[2], s[3]);
+            }
+            v = (v.x + v.y + v.z + v.w) - 2.0f * v.wzyx;
+            #pragma clang loop unroll(full)
+            for (ushort stride = 1; stride <= 4; stride *= 4) {
+                const float4 a = simd_shuffle_xor(v, stride);
+                const float4 b = simd_shuffle_xor(v, ushort(stride * 2));
+                const float4 c = simd_shuffle_xor(v, ushort(stride * 3));
+                v = ((v + a) + b) - c;
+            }
+            x[j] = v;
+        }
+        const float4 a = simd_shuffle_xor(x[0], 16);
+        const float4 b = simd_shuffle_xor(x[1], 16);
+        rotated[g * 2]     = (((x[0] + a) + x[1]) - b) * (1.0f / 16.0f);
+        rotated[g * 2 + 1] = (((x[1] + b) + x[0]) - a) * (1.0f / 16.0f);
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 2; ++j) {
+            const float4 v = abs(rotated[g * 2 + j]);
+            local_max = max(local_max, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+    }
+    float value = local_max;
+    value = max(value, simd_shuffle_xor(value, 16));
+    value = max(value, simd_shuffle_xor(value, 8));
+    value = max(value, simd_shuffle_xor(value, 4));
+    value = max(value, simd_shuffle_xor(value, 2));
+    value = max(value, simd_shuffle_xor(value, 1));
+    if (lane_id == 0)
+        scratch[sgid] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        value = lane_id < 8 ? scratch[lane_id] : 0.0f;
+        value = max(value, simd_shuffle_xor(value, 16));
+        value = max(value, simd_shuffle_xor(value, 8));
+        value = max(value, simd_shuffle_xor(value, 4));
+        value = max(value, simd_shuffle_xor(value, 2));
+        value = max(value, simd_shuffle_xor(value, 1));
+        if (lane_id == 0)
+            scratch[0] = value;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float max_abs   = scratch[0];
+    const float scale     = max_abs > 0.0f ? max_abs / 127.0f : (1.0f / 127.0f);
+    const float inv_scale = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
+    if (tid == 0)
+        ((device float*)(dst + p.scale_offset))[row] = scale;
+    device char4* dst4 = reinterpret_cast<device char4*>(dst + ulong(row) * SWQ_K);
+    #pragma clang loop unroll(full)
+    for (uint g = 0; g < groups_per_simd; ++g) {
+        const uint group = g * 8 + sgid;
+        if (group < SWQ_K / 256) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                const int4 rounded = int4(rint(rotated[g * 2 + j] * inv_scale));
+                dst4[group * 64 + j * 32 + lane_id] = char4(clamp(rounded, int4(-127), int4(127)));
+            }
+        }
+    }
+}

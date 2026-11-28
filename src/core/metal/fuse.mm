@@ -8,6 +8,8 @@
 // concat tensor.
 // sd.gated_residual.metal.v1: MUL(h, gate) -> ADD(residual), the gated
 // residual of every DiT block in one pass, without the F32 product tensor.
+// sd.swiglu_quantize.metal.v1: SWIGLU -> quantize_i8_convrot(256), the MLP
+// activation rotated and quantized straight from the gate/up projection.
 // SD_METAL_FUSE=0 disables the registrations.
 #include "core/ggml_extensions.h"
 #include "ggml-ext-metal.h"
@@ -20,7 +22,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace sd_metal_fuse {
@@ -36,12 +40,18 @@ namespace sd_metal_fuse {
     struct Kernels {
         id<MTLComputePipelineState> concat_cast = nil;
         id<MTLComputePipelineState> gated       = nil;
+        id<MTLLibrary> fast                     = nil;  // default math, for the swiglu quantizer
+        std::map<uint32_t, id<MTLComputePipelineState>> swiglu_quantize;
+        std::mutex mutex;
         ggml_ext_metal_buffer_fn buffer         = nullptr;
         ggml_ext_metal_submit_fn submit         = nullptr;
 
         ~Kernels() {
             [concat_cast release];
             [gated release];
+            for (auto& [k, pipeline] : swiglu_quantize)
+                [pipeline release];
+            [fast release];
         }
     };
 
@@ -264,7 +274,114 @@ namespace sd_metal_fuse {
 
     static ggml_status gated_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int n_nodes, void*, void* user_data) {
         Execution e = {context, nodes, n_nodes, static_cast<Kernels*>(user_data)};
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            NSLog(@"sd.cpp Metal fuse: gated residual fusion active");
+        }
         return e.kernels->submit(context->backend, gated_encode, &e);
+    }
+
+    // ---- SWIGLU -> quantize_i8_convrot(256) ----
+
+    struct SwigluQuantParams {
+        uint64_t src_row, scale_offset;
+        uint32_t rows;
+    };
+
+    static int swiglu_quantize_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
+        if (first + 1 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)))
+            return 0;
+        const auto* glu   = node_at(graph, first);
+        const auto* quant = node_at(graph, first + 1);
+        int group         = 0;
+        if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0 || glu->src[1] ||
+            !sd_ggml_convrot_describe(quant, &group) || group != 256 || quant->src[0] != glu)
+            return 0;
+        const auto* src = glu->src[0];
+        const int64_t k = glu->ne[0];
+        return src->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 && src->nb[0] == sizeof(float) && src->ne[0] == 2 * k &&
+                       src->nb[1] % 16 == 0 && ggml_is_contiguous(glu) && ggml_nrows(src) == ggml_nrows(glu) &&
+                       src->ne[2] * src->ne[3] == 1 && k % 256 == 0 && k <= 65536 && ggml_nrows(glu) <= INT32_MAX
+                   ? 2
+                   : 0;
+    }
+
+    static id<MTLComputePipelineState> swiglu_quantize_pipeline(Kernels* kernels, uint32_t k) {
+        std::lock_guard<std::mutex> lock(kernels->mutex);
+        auto it = kernels->swiglu_quantize.find(k);
+        if (it != kernels->swiglu_quantize.end())
+            return it->second;
+        MTLFunctionConstantValues* constants = [[MTLFunctionConstantValues alloc] init];
+        [constants setConstantValue:&k type:MTLDataTypeUInt atIndex:0];
+        NSError* error                       = nil;
+        id<MTLFunction> function             = [kernels->fast newFunctionWithName:@"sd_swiglu_quantize_h256" constantValues:constants error:&error];
+        [constants release];
+        id<MTLComputePipelineState> pipeline = function ? [kernels->fast.device newComputePipelineStateWithFunction:function error:&error] : nil;
+        [function release];
+        if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
+            NSLog(@"sd.cpp Metal fuse: swiglu quantizer for K=%u unavailable: %@", k, error);
+            [pipeline release];
+            pipeline = nil;
+        }
+        kernels->swiglu_quantize[k] = pipeline;
+        return pipeline;
+    }
+
+    static ggml_status swiglu_quantize_encode(void* command_buffer, void* user_data) {
+        auto& e            = *static_cast<Execution*>(user_data);
+        const auto* glu    = e.nodes[0];
+        const auto* quant  = e.nodes[1];
+        const auto* src    = glu->src[0];
+        const uint32_t k   = uint32_t(glu->ne[0]);
+        const uint64_t rows = uint64_t(ggml_nrows(glu)), padded = (rows + 3) / 4 * 4;
+        auto pipeline      = swiglu_quantize_pipeline(e.kernels, k);
+        if (!pipeline)
+            return GGML_STATUS_FAILED;
+        ggml_ext_metal_buffer bsrc, bdst, target;
+        size_t src_bytes, dst_bytes;
+        if (!bind_tensor(e.kernels, src, bsrc, src_bytes) || !bind_tensor(e.kernels, quant, bdst, dst_bytes))
+            return GGML_STATUS_FAILED;
+        dst_bytes        = ggml_nbytes(quant);
+        const bool alias = overlaps(bdst, dst_bytes, bsrc, src_bytes);
+        target           = bdst;
+        if (alias && (!e.context->workspace || !e.kernels->buffer(e.context->workspace, 0, dst_bytes, &target)))
+            return GGML_STATUS_FAILED;
+        const SwigluQuantParams p    = {uint64_t(src->nb[1]), uint64_t(k) * padded, uint32_t(rows)};
+        id<MTLCommandBuffer> command = (id<MTLCommandBuffer>)command_buffer;
+        if (padded != rows) {
+            // As int8.mm: padding rows and their scale slots stay defined.
+            const size_t first = size_t(k) * rows, scales = size_t(p.scale_offset) + size_t(rows) * sizeof(float);
+            id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
+            [clear fillBuffer:(id<MTLBuffer>)target.buffer range:NSMakeRange(target.offset + first, size_t(p.scale_offset) - first) value:0];
+            if (dst_bytes > scales)
+                [clear fillBuffer:(id<MTLBuffer>)target.buffer range:NSMakeRange(target.offset + scales, dst_bytes - scales) value:0];
+            [clear endEncoding];
+        }
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:(id<MTLBuffer>)bsrc.buffer offset:bsrc.offset atIndex:0];
+        [encoder setBuffer:(id<MTLBuffer>)target.buffer offset:target.offset atIndex:1];
+        [encoder setBytes:&p length:sizeof(p) atIndex:2];
+        [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+        if (alias) {
+            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+            [blit copyFromBuffer:(id<MTLBuffer>)target.buffer sourceOffset:target.offset
+                        toBuffer:(id<MTLBuffer>)bdst.buffer destinationOffset:bdst.offset size:dst_bytes];
+            [blit endEncoding];
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static ggml_status swiglu_quantize_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int n_nodes, void*, void* user_data) {
+        Execution e = {context, nodes, n_nodes, static_cast<Kernels*>(user_data)};
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            NSLog(@"sd.cpp Metal fuse: swiglu-quantize fusion active");
+        }
+        return e.kernels->submit(context->backend, swiglu_quantize_encode, &e);
     }
 
 }  // namespace sd_metal_fuse
@@ -305,12 +422,15 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
         kernels->concat_cast = pipeline(@"sd_concat_cast_f16");
         kernels->gated       = pipeline(@"sd_gated_residual");
         [library release];
+        MTLCompileOptions* fast_options = [[MTLCompileOptions alloc] init];
+        kernels->fast = [metal newLibraryWithSource:[NSString stringWithUTF8String:sd_metal_fuse_source] options:fast_options error:&error];
+        [fast_options release];
         if (!kernels->concat_cast || kernels->concat_cast.maxTotalThreadsPerThreadgroup < 256 || !kernels->gated ||
-            kernels->gated.maxTotalThreadsPerThreadgroup < 256) {
+            kernels->gated.maxTotalThreadsPerThreadgroup < 256 || !kernels->fast) {
             NSLog(@"sd.cpp Metal fuse: pipeline unavailable: %@", error);
             return;
         }
-        NSLog(@"sd.cpp Metal fuse: concat-to-FP16 and gated residual fusions enabled");
+        NSLog(@"sd.cpp Metal fuse: concat-to-FP16, gated residual and swiglu-quantize fusions enabled");
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
         desc.name                 = "sd.concat_cast.metal.v1";
@@ -326,6 +446,11 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
         desc.op      = GGML_OP_MUL;
         desc.match   = gated_match;
         desc.execute = gated_execute;
+        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        desc.name    = "sd.swiglu_quantize.metal.v1";
+        desc.op      = GGML_OP_GLU;
+        desc.match   = swiglu_quantize_match;
+        desc.execute = swiglu_quantize_execute;
         GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         static std::vector<std::unique_ptr<Kernels>> registrations;
         registrations.push_back(std::move(kernels));
