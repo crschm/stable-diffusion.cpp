@@ -8,7 +8,8 @@
 //        (CPU result against an FP64 product of the unquantized activations
 //        and the dequantized weights, sampled rows) for scale.
 // time:  GPU only. T(convrot) and T(convrot + linear), linear = difference;
-//        also the fused F32-input linear. Median of the repetitions.
+//        also the fused F32-input linear. Median of the repetitions (wall
+//        clock around compute and synchronize, so it includes submission).
 //
 // The GPU kernel is chosen by sd.cpp at registration: nnc NAInt8MatMul on
 // Neural Accelerators, unless SD_METAL_NNC_INT8=0 (then sd.cpp's own kernel).
@@ -137,9 +138,14 @@ namespace {
             ggml_free(ctx);
         }
         bool run(ggml_backend_t backend, ggml_cgraph* graph) {
-            if (!ggml_gallocr_alloc_graph(allocator, graph))
+            if (!ggml_gallocr_alloc_graph(allocator, graph)) {
+                fprintf(stderr, "graph allocation failed\n");
                 return false;
-            return ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
+            }
+            const ggml_status status = ggml_backend_graph_compute(backend, graph);
+            if (status != GGML_STATUS_SUCCESS)
+                fprintf(stderr, "graph compute failed: status %d\n", int(status));
+            return status == GGML_STATUS_SUCCESS;
         }
     };
 
@@ -268,8 +274,11 @@ namespace {
         std::vector<double> times;
         for (int i = 0; i < reps; ++i) {
             const double t0 = now_us();
-            if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+            const ggml_status status = ggml_backend_graph_compute(backend, graph);
+            if (status != GGML_STATUS_SUCCESS) {
+                fprintf(stderr, "graph compute failed in repetition %d: status %d\n", i, int(status));
                 return -1;
+            }
             ggml_backend_synchronize(backend);
             times.push_back(now_us() - t0);
         }
@@ -281,13 +290,24 @@ namespace {
 
     int time_case(ggml_backend_t gpu, const Case& c, int group, int reps) {
         const Data d = make_data(c, 7);
-        Graph g(gpu, c, d, group);
         const double flop = 2.0 * c.m * c.n * c.k;
         double clo, chi, plo, phi, flo, fhi;
-        // Alternate the three graphs so a drift in clock affects all alike.
-        const double tc = median_us(gpu, g, g.g_convrot, reps, &clo, &chi);
-        const double tp = median_us(gpu, g, g.g_packed, reps, &plo, &phi);
-        const double tf = median_us(gpu, g, g.g_fused, reps, &flo, &fhi);
+        // One Graph (own nodes, own allocator) per measured graph: nodes shared
+        // between graphs keep their data pointer when the allocator of the
+        // next graph grows and frees its buffer.
+        double tc, tp, tf;
+        {
+            Graph g(gpu, c, d, group);
+            tc = median_us(gpu, g, g.g_convrot, reps, &clo, &chi);
+        }
+        {
+            Graph g(gpu, c, d, group);
+            tp = median_us(gpu, g, g.g_packed, reps, &plo, &phi);
+        }
+        {
+            Graph g(gpu, c, d, group);
+            tf = median_us(gpu, g, g.g_fused, reps, &flo, &fhi);
+        }
         if (tc < 0 || tp < 0 || tf < 0) {
             printf("TIME %-30s graph failed\n", c.name);
             return 1;
