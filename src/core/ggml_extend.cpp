@@ -286,6 +286,16 @@ ggml_tensor* ggml_ext_linear_i8_tensorwise(GGMLRunnerContext* runner_ctx,
     auto ctx = runner_ctx->ggml_ctx;
 #ifndef SD_USE_UPSTREAM_GGML
     x = ggml_ext_prepare_i8_input(runner_ctx, x);
+    // The input scale guards FP16 matmuls against overflow (Qwen Image's to_out, 1/32).
+    // Dynamic per-row INT8 quantization is invariant to a power-of-two scale: the
+    // rotated values, row scales and quantized rows only change by that exact
+    // factor, which the descale removes again. On Metal the two full-tensor
+    // SCALE passes are skipped; other backends keep their fusions of the scale.
+    int scale_exponent = 0;
+    if (x->type == GGML_TYPE_F32 && convrot_group_size > 0 && scale != 1.f && scale > 0.f &&
+        std::frexp(scale, &scale_exponent) == 0.5f && sd_backend_is_metal(runner_ctx->backend)) {
+        scale = 1.f;
+    }
     if (x->type == GGML_TYPE_F32 && convrot_group_size > 0 && scale == 1.f) {
         x = ggml_ext_quantize_i8_convrot(runner_ctx, x, convrot_group_size);
     }
