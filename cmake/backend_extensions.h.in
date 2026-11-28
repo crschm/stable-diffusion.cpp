@@ -11,6 +11,8 @@ void sd_ggml_register_metal_attention(ggml_backend_dev_t device);
 void sd_ggml_register_metal_conv2d(ggml_backend_dev_t device);
 void sd_ggml_register_metal_rms_norm(ggml_backend_dev_t device);
 
+void sd_ggml_register_metal_fuse(ggml_backend_dev_t device);
+
 void sd_ggml_register_vulkan_rope(ggml_backend_dev_t device);
 void sd_ggml_register_vulkan_i8(ggml_backend_dev_t device);
 void sd_ggml_register_vulkan_rms_affine(ggml_backend_dev_t device);

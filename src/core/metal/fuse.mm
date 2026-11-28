@@ -1,0 +1,245 @@
+// Elementwise fusions on Metal for the DiT block's glue between the INT8
+// linears and the nnc attention (op profile 2026-11-28:
+// CONCAT, CPY, MUL and ADD of 64 MiB F32 tensors were most of the ggml time
+// per step). Same semantics as the CUDA fusions in src/core/cuda/affine.cu.
+//
+// sd.concat_cast.metal.v1: CONCAT -> [PERMUTE] -> CPY(F16), the prefix K/V
+// concatenation of Qwen Image 2.1 written once in FP16, without the F32
+// concat tensor. SD_METAL_FUSE=0 disables the registrations.
+#include "core/ggml_extensions.h"
+#include "ggml-ext-metal.h"
+#include "int8_source.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace sd_metal_fuse {
+
+    struct ConcatCastParams {
+        uint32_t ne[4];
+        uint32_t map[4];
+        uint32_t dim, split;
+        uint64_t a_nb[4];
+        uint64_t b_nb[4];
+    };
+
+    struct Kernels {
+        id<MTLComputePipelineState> concat_cast = nil;
+        ggml_ext_metal_buffer_fn buffer         = nullptr;
+        ggml_ext_metal_submit_fn submit         = nullptr;
+
+        ~Kernels() {
+            [concat_cast release];
+        }
+    };
+
+    static ggml_tensor* node_at(const ggml_cgraph* graph, int i) {
+        return ggml_graph_node(const_cast<ggml_cgraph*>(graph), i);
+    }
+
+    static bool fits_uint32(int64_t value) {
+        return value > 0 && value <= int64_t(UINT32_MAX);
+    }
+
+    static bool float_rows(const ggml_tensor* t) {
+        return t && t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) &&
+               (t->nb[1] | t->nb[2] | t->nb[3]) % sizeof(float) == 0;
+    }
+
+    // Destination dimension m walks concat dimension map[m]: the view's stride
+    // and extent equal the concat tensor's along exactly one dimension.
+    static bool dimension_map(const ggml_tensor* concat, const ggml_tensor* view, uint32_t map[4]) {
+        bool used[4] = {};
+        for (int m = 0; m < 4; ++m) {
+            int found = -1;
+            for (int k = 0; k < 4 && found < 0; ++k)
+                if (!used[k] && view->ne[m] == concat->ne[k] && (view->ne[m] == 1 || view->nb[m] == concat->nb[k]))
+                    found = k;
+            if (found < 0)
+                return false;
+            used[found] = true;
+            map[m]      = uint32_t(found);
+        }
+        return map[0] == 0;
+    }
+
+    // [CONCAT, PERMUTE?, CPY] at `first`, returning the node count or 0.
+    static int concat_cast_count(const ggml_cgraph* graph, int first, uint32_t map[4]) {
+        const int n         = ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph));
+        const auto* concat  = node_at(graph, first);
+        if (concat->op != GGML_OP_CONCAT || first + 1 >= n)
+            return 0;
+        const auto* next    = node_at(graph, first + 1);
+        const bool permuted = next->op == GGML_OP_PERMUTE;
+        const int count     = permuted ? 3 : 2;
+        if (first + count > n)
+            return 0;
+        const auto* view = permuted ? next : concat;
+        const auto* dst  = node_at(graph, first + count - 1);
+        const int dim    = concat->op_params[0];
+        if (concat->type != GGML_TYPE_F32 || !ggml_is_contiguous(concat) || dim < 0 || dim > 3 ||
+            !float_rows(concat->src[0]) || !float_rows(concat->src[1]) || concat->ne[0] % 4 ||
+            (permuted && next->src[0] != concat) ||
+            dst->op != GGML_OP_CPY || dst->src[0] != view || dst->type != GGML_TYPE_F16 || !ggml_is_contiguous(dst) ||
+            !ggml_are_same_shape(dst, view) || !fits_uint32(dst->ne[1]) || !fits_uint32(dst->ne[2] * dst->ne[3]))
+            return 0;
+        uint32_t identity[4] = {0, 1, 2, 3};
+        if (permuted ? !dimension_map(concat, view, map) : (std::memcpy(map, identity, sizeof(identity)), false))
+            return 0;
+        return count;
+    }
+
+    static int match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
+        uint32_t map[4];
+        return concat_cast_count(graph, first, map);
+    }
+
+    static bool bind_tensor(Kernels* kernels, const ggml_tensor* tensor, ggml_ext_metal_buffer& result, size_t& bytes) {
+        auto buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+        if (!buffer || !tensor->data)
+            return false;
+        const size_t offset = uintptr_t(tensor->data) - uintptr_t(ggml_backend_buffer_get_base(buffer));
+        bytes               = ggml_type_size(tensor->type);
+        for (int i = 0; i < GGML_MAX_DIMS; ++i)
+            bytes += size_t(tensor->ne[i] - 1) * tensor->nb[i];
+        return kernels->buffer(buffer, offset, bytes, &result);
+    }
+
+    static bool overlaps(const ggml_ext_metal_buffer& a, size_t a_bytes, const ggml_ext_metal_buffer& b, size_t b_bytes) {
+        return a.buffer == b.buffer && a.offset < b.offset + b_bytes && b.offset < a.offset + a_bytes;
+    }
+
+    static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int n_nodes, void**, size_t* bytes, void*) {
+        // Room to write apart when the destination shares storage with a source.
+        *bytes = ggml_nbytes(nodes[n_nodes - 1]);
+        return GGML_STATUS_SUCCESS;
+    }
+
+    struct Execution {
+        const ggml_ext_execution_context* context;
+        ggml_tensor* const* nodes;
+        int n_nodes;
+        Kernels* kernels;
+    };
+
+    static ggml_status encode(void* command_buffer, void* user_data) {
+        auto& e             = *static_cast<Execution*>(user_data);
+        const auto* concat  = e.nodes[0];
+        const auto* dst     = e.nodes[e.n_nodes - 1];
+        const auto* view    = dst->src[0];
+        const auto* a       = concat->src[0];
+        const auto* b       = concat->src[1];
+        ConcatCastParams p  = {};
+        if (e.n_nodes == 3) {
+            if (!dimension_map(concat, view, p.map))
+                return GGML_STATUS_FAILED;
+        } else {
+            for (uint32_t m = 0; m < 4; ++m)
+                p.map[m] = m;
+        }
+        ggml_ext_metal_buffer ba, bb, bdst, target;
+        size_t a_bytes, b_bytes, dst_bytes;
+        if (!bind_tensor(e.kernels, a, ba, a_bytes) || !bind_tensor(e.kernels, b, bb, b_bytes) ||
+            !bind_tensor(e.kernels, dst, bdst, dst_bytes))
+            return GGML_STATUS_FAILED;
+        const bool alias = overlaps(bdst, dst_bytes, ba, a_bytes) || overlaps(bdst, dst_bytes, bb, b_bytes);
+        target           = bdst;
+        if (alias && (!e.context->workspace || !e.kernels->buffer(e.context->workspace, 0, dst_bytes, &target)))
+            return GGML_STATUS_FAILED;
+        p.dim   = uint32_t(concat->op_params[0]);
+        p.split = uint32_t(a->ne[p.dim]);
+        for (int i = 0; i < 4; ++i) {
+            p.ne[i]   = uint32_t(dst->ne[i]);
+            p.a_nb[i] = uint64_t(a->nb[i]);
+            p.b_nb[i] = uint64_t(b->nb[i]);
+        }
+        id<MTLCommandBuffer> command         = (id<MTLCommandBuffer>)command_buffer;
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:e.kernels->concat_cast];
+        [encoder setBuffer:(id<MTLBuffer>)ba.buffer offset:ba.offset atIndex:0];
+        [encoder setBuffer:(id<MTLBuffer>)bb.buffer offset:bb.offset atIndex:1];
+        [encoder setBuffer:(id<MTLBuffer>)target.buffer offset:target.offset atIndex:2];
+        [encoder setBytes:&p length:sizeof(p) atIndex:3];
+        const NSUInteger x = p.ne[0] / 4, width = std::max<NSUInteger>(1, std::min<NSUInteger>(x, 32));
+        [encoder dispatchThreads:MTLSizeMake(x, p.ne[1], NSUInteger(p.ne[2]) * p.ne[3])
+           threadsPerThreadgroup:MTLSizeMake(width, std::max<NSUInteger>(1, 256 / width), 1)];
+        [encoder endEncoding];
+        if (alias) {
+            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+            [blit copyFromBuffer:(id<MTLBuffer>)target.buffer sourceOffset:target.offset
+                        toBuffer:(id<MTLBuffer>)bdst.buffer destinationOffset:bdst.offset size:ggml_nbytes(dst)];
+            [blit endEncoding];
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static ggml_status execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int n_nodes, void*, void* user_data) {
+        Execution e = {context, nodes, n_nodes, static_cast<Kernels*>(user_data)};
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            NSLog(@"sd.cpp Metal fuse: concat-to-FP16 fusion active (%d nodes)", n_nodes);
+        }
+        return e.kernels->submit(context->backend, encode, &e);
+    }
+
+}  // namespace sd_metal_fuse
+
+void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
+    using namespace sd_metal_fuse;
+    const char* off = std::getenv("SD_METAL_FUSE");
+    if (off && std::strcmp(off, "0") == 0)
+        return;
+    auto reg        = ggml_backend_dev_backend_reg(device);
+    auto get_device = reinterpret_cast<ggml_ext_metal_device_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_device_v1"));
+    auto get_buffer = reinterpret_cast<ggml_ext_metal_buffer_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_buffer_v1"));
+    auto submit     = reinterpret_cast<ggml_ext_metal_submit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_submit_v1"));
+    if (!get_device || !get_buffer || !submit)
+        return;
+    @autoreleasepool {
+        id<MTLDevice> metal = (id<MTLDevice>)get_device(device);
+        if (!metal)
+            return;
+        auto kernels    = std::make_unique<Kernels>();
+        kernels->buffer = get_buffer;
+        kernels->submit = submit;
+        MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
+        options.mathMode           = MTLMathModeSafe;
+        NSError* error             = nil;
+        id<MTLLibrary> library     = [metal newLibraryWithSource:[NSString stringWithUTF8String:sd_metal_fuse_source] options:options error:&error];
+        [options release];
+        if (!library) {
+            NSLog(@"sd.cpp Metal fuse: kernels failed to compile: %@", error);
+            return;
+        }
+        id<MTLFunction> function = [library newFunctionWithName:@"sd_concat_cast_f16"];
+        kernels->concat_cast     = function ? [metal newComputePipelineStateWithFunction:function error:&error] : nil;
+        [function release];
+        [library release];
+        if (!kernels->concat_cast || kernels->concat_cast.maxTotalThreadsPerThreadgroup < 256) {
+            NSLog(@"sd.cpp Metal fuse: pipeline unavailable: %@", error);
+            return;
+        }
+        NSLog(@"sd.cpp Metal fuse: concat-to-FP16 fusion enabled");
+        ggml_ext_kernel_desc desc = {};
+        desc.abi_version          = GGML_EXT_ABI_VERSION;
+        desc.name                 = "sd.concat_cast.metal.v1";
+        desc.op                   = GGML_OP_CONCAT;
+        desc.priority             = 200;
+        desc.match                = match;
+        desc.prepare              = prepare;
+        desc.destroy              = [](void*, void*) {};
+        desc.execute              = execute;
+        desc.user_data            = kernels.get();
+        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        static std::vector<std::unique_ptr<Kernels>> registrations;
+        registrations.push_back(std::move(kernels));
+    }
+}
