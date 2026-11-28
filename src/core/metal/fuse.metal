@@ -42,3 +42,18 @@ kernel void sd_concat_cast_f16(device const char* a [[buffer(0)]],
     const ulong row = (ulong(j[3]) * p.ne[2] + j[2]) * p.ne[1] + j[1];
     dst[(row * p.ne[0] + q0) / 4] = half4(v);
 }
+
+// MUL(h, gate) -> ADD(residual): out = residual + h * gate with the gate one
+// row broadcast over all rows; the product and the sum are rounded apart, as
+// ggml's MUL and ADD kernels do (the library compiles with fast math off).
+kernel void sd_gated_residual(device const float4* h [[buffer(0)]],
+                              device const float4* gate [[buffer(1)]],
+                              device const float4* residual [[buffer(2)]],
+                              device float4* dst [[buffer(3)]],
+                              constant uint2& p [[buffer(4)]],  // row length / 4, element count / 4
+                              uint i [[thread_position_in_grid]]) {
+    if (i >= p.y)
+        return;
+    const float4 m = h[i] * gate[i % p.x];
+    dst[i]         = residual[i] + m;
+}

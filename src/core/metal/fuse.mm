@@ -5,7 +5,10 @@
 //
 // sd.concat_cast.metal.v1: CONCAT -> [PERMUTE] -> CPY(F16), the prefix K/V
 // concatenation of Qwen Image 2.1 written once in FP16, without the F32
-// concat tensor. SD_METAL_FUSE=0 disables the registrations.
+// concat tensor.
+// sd.gated_residual.metal.v1: MUL(h, gate) -> ADD(residual), the gated
+// residual of every DiT block in one pass, without the F32 product tensor.
+// SD_METAL_FUSE=0 disables the registrations.
 #include "core/ggml_extensions.h"
 #include "ggml-ext-metal.h"
 #include "int8_source.h"
@@ -32,11 +35,13 @@ namespace sd_metal_fuse {
 
     struct Kernels {
         id<MTLComputePipelineState> concat_cast = nil;
+        id<MTLComputePipelineState> gated       = nil;
         ggml_ext_metal_buffer_fn buffer         = nullptr;
         ggml_ext_metal_submit_fn submit         = nullptr;
 
         ~Kernels() {
             [concat_cast release];
+            [gated release];
         }
     };
 
@@ -190,6 +195,78 @@ namespace sd_metal_fuse {
         return e.kernels->submit(context->backend, encode, &e);
     }
 
+    // ---- MUL(h, gate) -> ADD(residual) ----
+
+    static bool contiguous_f32(const ggml_tensor* t) {
+        return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
+    }
+
+    // The residual operand of the ADD at first + 1, or null when [MUL, ADD] is not a gated residual.
+    static const ggml_tensor* gated_residual(const ggml_cgraph* graph, int first) {
+        if (first + 1 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)))
+            return nullptr;
+        const auto* mul = node_at(graph, first);
+        const auto* add = node_at(graph, first + 1);
+        if (mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD || (add->src[0] != mul && add->src[1] != mul))
+            return nullptr;
+        const auto* h        = mul->src[0];
+        const auto* gate     = mul->src[1];
+        const auto* residual = add->src[0] == mul ? add->src[1] : add->src[0];
+        const bool ok = residual != mul && contiguous_f32(h) && contiguous_f32(gate) && contiguous_f32(residual) &&
+                        contiguous_f32(mul) && contiguous_f32(add) && ggml_are_same_shape(h, mul) &&
+                        ggml_are_same_shape(mul, add) && ggml_are_same_shape(residual, add) && gate->ne[0] == h->ne[0] &&
+                        ggml_nelements(gate) == h->ne[0] && h->ne[0] % 4 == 0 && ggml_nelements(add) / 4 <= int64_t(UINT32_MAX);
+        return ok ? residual : nullptr;
+    }
+
+    static int gated_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
+        return gated_residual(graph, first) ? 2 : 0;
+    }
+
+    static ggml_status gated_encode(void* command_buffer, void* user_data) {
+        auto& e              = *static_cast<Execution*>(user_data);
+        const auto* mul      = e.nodes[0];
+        const auto* add      = e.nodes[1];
+        const auto* h        = mul->src[0];
+        const auto* gate     = mul->src[1];
+        const auto* residual = add->src[0] == mul ? add->src[1] : add->src[0];
+        ggml_ext_metal_buffer bh, bg, br, bdst, target;
+        size_t h_bytes, g_bytes, r_bytes, dst_bytes;
+        if (!bind_tensor(e.kernels, h, bh, h_bytes) || !bind_tensor(e.kernels, gate, bg, g_bytes) ||
+            !bind_tensor(e.kernels, residual, br, r_bytes) || !bind_tensor(e.kernels, add, bdst, dst_bytes))
+            return GGML_STATUS_FAILED;
+        // Pointwise: the destination may be exactly h or the residual; any other overlap is written apart.
+        auto same  = [&](const ggml_ext_metal_buffer& b) { return b.buffer == bdst.buffer && b.offset == bdst.offset; };
+        const bool alias = (overlaps(bdst, dst_bytes, bh, h_bytes) && !same(bh)) || overlaps(bdst, dst_bytes, bg, g_bytes) ||
+                           (overlaps(bdst, dst_bytes, br, r_bytes) && !same(br));
+        target           = bdst;
+        if (alias && (!e.context->workspace || !e.kernels->buffer(e.context->workspace, 0, dst_bytes, &target)))
+            return GGML_STATUS_FAILED;
+        const uint32_t p[2]                  = {uint32_t(h->ne[0] / 4), uint32_t(ggml_nelements(add) / 4)};
+        id<MTLCommandBuffer> command         = (id<MTLCommandBuffer>)command_buffer;
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:e.kernels->gated];
+        [encoder setBuffer:(id<MTLBuffer>)bh.buffer offset:bh.offset atIndex:0];
+        [encoder setBuffer:(id<MTLBuffer>)bg.buffer offset:bg.offset atIndex:1];
+        [encoder setBuffer:(id<MTLBuffer>)br.buffer offset:br.offset atIndex:2];
+        [encoder setBuffer:(id<MTLBuffer>)target.buffer offset:target.offset atIndex:3];
+        [encoder setBytes:p length:sizeof(p) atIndex:4];
+        [encoder dispatchThreads:MTLSizeMake(p[1], 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+        if (alias) {
+            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+            [blit copyFromBuffer:(id<MTLBuffer>)target.buffer sourceOffset:target.offset
+                        toBuffer:(id<MTLBuffer>)bdst.buffer destinationOffset:bdst.offset size:ggml_nbytes(add)];
+            [blit endEncoding];
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static ggml_status gated_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int n_nodes, void*, void* user_data) {
+        Execution e = {context, nodes, n_nodes, static_cast<Kernels*>(user_data)};
+        return e.kernels->submit(context->backend, gated_encode, &e);
+    }
+
 }  // namespace sd_metal_fuse
 
 void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
@@ -219,15 +296,21 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
             NSLog(@"sd.cpp Metal fuse: kernels failed to compile: %@", error);
             return;
         }
-        id<MTLFunction> function = [library newFunctionWithName:@"sd_concat_cast_f16"];
-        kernels->concat_cast     = function ? [metal newComputePipelineStateWithFunction:function error:&error] : nil;
-        [function release];
+        auto pipeline = [&](NSString* name) {
+            id<MTLFunction> function           = [library newFunctionWithName:name];
+            id<MTLComputePipelineState> result = function ? [metal newComputePipelineStateWithFunction:function error:&error] : nil;
+            [function release];
+            return result;
+        };
+        kernels->concat_cast = pipeline(@"sd_concat_cast_f16");
+        kernels->gated       = pipeline(@"sd_gated_residual");
         [library release];
-        if (!kernels->concat_cast || kernels->concat_cast.maxTotalThreadsPerThreadgroup < 256) {
+        if (!kernels->concat_cast || kernels->concat_cast.maxTotalThreadsPerThreadgroup < 256 || !kernels->gated ||
+            kernels->gated.maxTotalThreadsPerThreadgroup < 256) {
             NSLog(@"sd.cpp Metal fuse: pipeline unavailable: %@", error);
             return;
         }
-        NSLog(@"sd.cpp Metal fuse: concat-to-FP16 fusion enabled");
+        NSLog(@"sd.cpp Metal fuse: concat-to-FP16 and gated residual fusions enabled");
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
         desc.name                 = "sd.concat_cast.metal.v1";
@@ -238,6 +321,11 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
         desc.destroy              = [](void*, void*) {};
         desc.execute              = execute;
         desc.user_data            = kernels.get();
+        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        desc.name    = "sd.gated_residual.metal.v1";
+        desc.op      = GGML_OP_MUL;
+        desc.match   = gated_match;
+        desc.execute = gated_execute;
         GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         static std::vector<std::unique_ptr<Kernels>> registrations;
         registrations.push_back(std::move(kernels));
