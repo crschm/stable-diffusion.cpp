@@ -86,6 +86,14 @@ namespace WAN {
                 lp2 -= (int)cache_x->ne[2];
             }
 
+            if (lp2 == 0 && rp2 == 0 && w->ne[2] == 1 && x->ne[2] == 1 && !ctx->circular_x_enabled && !ctx->circular_y_enabled) {
+                // Single frame, no temporal taps: the 2D convolution pads itself, no padded copy.
+                return ggml_ext_conv_3d(ctx, x, w, b, in_channels,
+                                        std::get<2>(stride), std::get<1>(stride), std::get<0>(stride),
+                                        lp0, lp1, 0,
+                                        std::get<2>(dilation), std::get<1>(dilation), std::get<0>(dilation),
+                                        false, ctx->conv3d_direct_enabled, scale, true);
+            }
             x = ggml_ext_pad_ext(ctx, x, lp0, rp0, lp1, rp1, lp2, rp2, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
             return ggml_ext_conv_3d(ctx, x, w, b, in_channels,
                                     std::get<2>(stride), std::get<1>(stride), std::get<0>(stride),
