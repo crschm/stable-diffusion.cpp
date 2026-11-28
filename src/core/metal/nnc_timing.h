@@ -1,8 +1,8 @@
-// Optional GPU timing of the extension command buffers (INT8 linear and nnc
-// attention). SD_METAL_NNC_TIMING=1 adds a completion handler to each
+// Optional GPU timing of the extension command buffers (INT8 linear, nnc
+// attention and RoPE). SD_METAL_NNC_TIMING=1 adds a completion handler to each
 // command buffer an extension op submits and sums GPUEndTime - GPUStartTime
 // per kind; every 5 s of wall time one cumulative line goes to the log:
-//   sd.cpp Metal ext timing: t=<epoch s> linear n=<count> gpu=<s> attention n=<count> gpu=<s>
+//   sd.cpp Metal ext timing: t=<epoch s> linear n=<count> gpu=<s> attention n=<count> gpu=<s> rope n=<count> gpu=<s>
 // A reader takes two lines inside a sampling window and divides the GPU
 // seconds by the wall seconds between them to get the share of the step the
 // GPU spent in these kernels (the rest is ggml's graph work and gaps).
@@ -19,7 +19,7 @@
 
 namespace sd_metal_timing {
 
-    enum Kind { LINEAR = 0, ATTENTION = 1, KINDS = 2 };
+    enum Kind { LINEAR = 0, ATTENTION = 1, ROPE = 2, KINDS = 3 };
 
     struct State {
         bool enabled = false;
@@ -59,9 +59,9 @@ namespace sd_metal_timing {
             const double now = epoch_seconds();
             if (now - s.last_log >= 5.0) {
                 s.last_log = now;
-                NSLog(@"sd.cpp Metal ext timing: t=%.3f linear n=%llu gpu=%.4f attention n=%llu gpu=%.4f", now,
+                NSLog(@"sd.cpp Metal ext timing: t=%.3f linear n=%llu gpu=%.4f attention n=%llu gpu=%.4f rope n=%llu gpu=%.4f", now,
                       (unsigned long long)s.count[LINEAR], s.gpu[LINEAR], (unsigned long long)s.count[ATTENTION],
-                      s.gpu[ATTENTION]);
+                      s.gpu[ATTENTION], (unsigned long long)s.count[ROPE], s.gpu[ROPE]);
             }
         }];
     }
