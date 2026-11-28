@@ -7,11 +7,16 @@
 // check: every case on GPU and CPU, prints the largest absolute difference,
 //   the number of differing values and "CHECK PASS" or "CHECK FAIL".
 // time <reps>: median GPU wall time of the Qwen case node alone.
+// fallback: the generic ggml decomposition ggml_ext_rope_apply builds when no
+//   backend kernel takes the op (as on Metal before this kernel), run on the
+//   GPU, against the CPU kernel; shows whether switching changes the numbers.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "core/ggml_extend.h"
 #include "core/ggml_extensions.h"
+#include "core/ggml_runner.h"
 
 #include <algorithm>
 #include <chrono>
@@ -74,8 +79,8 @@ namespace {
         ggml_gallocr_t allocator   = nullptr;
         bool ok                    = false;
 
-        Graph(ggml_backend_t backend, const Case& c, const Inputs& in) {
-            ctx = ggml_init({ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true});
+        Graph(ggml_backend_t backend, const Case& c, const Inputs& in, bool fallback = false) {
+            ctx = ggml_init({ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true});
             // strided: storage [d, tokens, heads], viewed as [d, heads, tokens] (nb1 and nb2 swapped)
             ggml_tensor* xs = c.strided ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.d, c.tokens, c.heads)
                                         : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.d, c.heads, c.tokens, 1);
@@ -86,8 +91,14 @@ namespace {
             ggml_tensor* x = c.strided ? ggml_permute(ctx, xs, 0, 2, 1, 3) : xs;
             ggml_tensor* inputs[] = {x, pe};
             int32_t interleaved   = c.interleaved ? 1 : 0;
-            out                   = ggml_ext_op_create(ctx, sd_ggml_rope_op(), inputs, 2, &interleaved);
-            graph                 = ggml_new_graph(ctx);
+            if (fallback) {
+                GGMLRunnerContext runner;  // no backend: ggml_ext_rope_apply skips the custom op
+                runner.ggml_ctx = ctx;
+                out             = ggml_ext_rope_apply(&runner, x, pe, c.interleaved);
+            } else {
+                out = ggml_ext_op_create(ctx, sd_ggml_rope_op(), inputs, 2, &interleaved);
+            }
+            graph = ggml_new_graph(ctx);
             ggml_build_forward_expand(graph, out);
             allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
             ok        = out && ggml_backend_supports_op(backend, out);
@@ -115,8 +126,8 @@ namespace {
         return backend;
     }
 
-    bool compute(ggml_backend_t backend, const Case& c, const Inputs& in, std::vector<float>& out) {
-        Graph g(backend, c, in);
+    bool compute(ggml_backend_t backend, const Case& c, const Inputs& in, std::vector<float>& out, bool fallback = false) {
+        Graph g(backend, c, in, fallback);
         if (!g.run(backend))
             return false;
         out.resize(ggml_nelements(g.out));
@@ -124,7 +135,7 @@ namespace {
         return true;
     }
 
-    int check() {
+    int check(bool fallback) {
         ggml_backend_t gpu = gpu_backend();
         ggml_backend_t cpu = ggml_backend_cpu_init();
         if (!gpu || !cpu) {
@@ -132,12 +143,12 @@ namespace {
             return 1;
         }
         sd_ggml_register_extensions(cpu);
-        printf("gpu: %s\n", ggml_backend_name(gpu));
+        printf("gpu: %s, %s against the CPU kernel\n", ggml_backend_name(gpu), fallback ? "generic decomposition" : "rope kernel");
         bool pass = true;
         for (const auto& c : cases) {
             const Inputs in = make_inputs(c, 7);
             std::vector<float> a, b;
-            if (!compute(gpu, c, in, a) || !compute(cpu, c, in, b) || a.size() != b.size()) {
+            if (!compute(gpu, c, in, a, fallback) || !compute(cpu, c, in, b) || a.size() != b.size()) {
                 printf("%-32s FAILED to run\n", c.name);
                 pass = false;
                 continue;
@@ -195,9 +206,11 @@ namespace {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "check";
     if (mode == "check")
-        return check();
+        return check(false);
+    if (mode == "fallback")
+        return check(true);
     if (mode == "time")
         return time_case(argc > 2 ? std::atoi(argv[2]) : 50);
-    fprintf(stderr, "usage: rope-check check | time <reps>\n");
+    fprintf(stderr, "usage: rope-check check | fallback | time <reps>\n");
     return 2;
 }
