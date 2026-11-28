@@ -9,6 +9,14 @@
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_runner.h"
 
+#include <cstring>
+
+static bool sd_backend_is_metal(ggml_backend_t backend) {
+    const auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+    const auto reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "Metal") == 0;
+}
+
 ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
     auto ctx = runner_ctx->ggml_ctx;
     if (ggml_is_contiguous(x)) {
@@ -810,6 +818,25 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
             q_in = ggml_pad(ctx, q_in, static_cast<int>(64 - d_head), 0, 0, 0);
             k_in = ggml_pad(ctx, k_in, static_cast<int>(64 - d_head), 0, 0, 0);
             v_in = ggml_pad(ctx, v_in, static_cast<int>(64 - d_head), 0, 0, 0);
+        }
+        // Metal, long sequences (the nnc INT8 attention's range, src/core/metal/attention.mm
+        // `preferred`): K and V in FP16 with rows before heads ([batch][rows][heads][D]), the layout
+        // the nnc kernel reads directly, so its staging gathers are skipped. V arrives in that layout
+        // already ([D, heads, rows]); K ([D, rows, heads]) is permuted on the copy to FP16.
+        const bool row_major_kv = sd_backend_is_metal(backend) && kv_scale == 1.0f && !pad_head && N == 1 &&
+                                  mask_in == nullptr && L_q >= 1024 && L_k >= 1024 && k_in->ne[2] == n_kv_head &&
+                                  v_in->ne[1] == n_kv_head && v_in->ne[2] == L_k;
+        if (row_major_kv) {
+            auto k_f32 = k_in, v_f32 = v_in;
+            k_in       = ggml_permute(ctx, ggml_cast(ctx, ggml_permute(ctx, k_f32, 0, 2, 1, 3), GGML_TYPE_F16), 0, 2, 1, 3);
+            v_in       = ggml_permute(ctx, ggml_cast(ctx, v_f32, GGML_TYPE_F16), 0, 2, 1, 3);
+            auto out   = ggml_flash_attn_ext(ctx, q_in, k_in, v_in, nullptr, scale, 0, 0);
+            if (ggml_backend_supports_op(backend, out)) {
+                ggml_prec_set_acc(out, GGML_PREC_F32);
+                return out;
+            }
+            k_in = k_f32;  // the generic layout below
+            v_in = v_f32;
         }
         if (kv_scale != 1.0f) {
             k_in = ggml_ext_scale(runner_ctx, k_in, kv_scale);
