@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "nnc_kernels.h"
+#include "nnc_timing.h"
 
 namespace sd_metal {
 
@@ -198,6 +199,7 @@ namespace sd_metal {
         const uint32_t k             = uint32_t(input->ne[0]);
         const uint32_t rows          = uint32_t(e.linear ? ggml_nrows(e.node) : ggml_nrows(input));
         id<MTLCommandBuffer> command = (id<MTLCommandBuffer>)command_buffer;
+        sd_metal_timing::observe(command, sd_metal_timing::LINEAR);
         ggml_ext_metal_buffer x, dst, output, rotated, packed, xs, w, ws, bias;
         if (!bind_tensor(kernels, input, x) || !bind_tensor(kernels, e.node, dst))
             return GGML_STATUS_FAILED;

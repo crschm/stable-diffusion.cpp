@@ -12,6 +12,7 @@
 #include "ggml-ext-metal.h"
 #include "int8_source.h"
 #include "nnc_kernels.h"
+#include "nnc_timing.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -200,6 +201,7 @@ namespace sd_metal_attention {
         };
         const auto& p = s.params;
         id<MTLCommandBuffer> command          = (id<MTLCommandBuffer>)command_buffer;
+        sd_metal_timing::observe(command, sd_metal_timing::ATTENTION);
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         auto f16_from = [&](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 ? kernels->gather_f32_f16 : kernels->gather_f16_f16; };
         gather(encoder, f16_from(s.q), q, at(s.q16), rows_before_heads(s.q, s.q->ne[1]));
