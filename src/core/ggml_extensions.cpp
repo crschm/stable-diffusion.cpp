@@ -316,6 +316,46 @@ bool sd_ggml_conv2d_describe(const ggml_tensor* node, SDConv2DAttributes* attrib
     return true;
 }
 
+static bool rms_norm_outer_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 2) {
+        return false;
+    }
+    const auto* x = inputs[0];
+    const auto* g = inputs[1];
+    if (!x || !g || x->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(g) ||
+        ggml_nelements(g) != x->ne[3]) {
+        return false;
+    }
+    out->type = GGML_TYPE_F32;
+    std::memcpy(out->ne, x->ne, sizeof(out->ne));
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_rms_norm_outer_op() {
+    static const ggml_ext_op_t op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.rms_norm_outer.v1", sizeof(float), rms_norm_outer_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_rms_norm_outer_describe(const ggml_tensor* node, float* eps) {
+    if (!node || ggml_ext_op_get(node) != sd_ggml_rms_norm_outer_op() || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node)) {
+        return false;
+    }
+    ggml_tensor* inputs[] = {node->src[0], node->src[1]};
+    ggml_ext_tensor_desc out;
+    if (!rms_norm_outer_infer(inputs, 2, nullptr, &out) || std::memcmp(out.ne, node->ne, sizeof(out.ne)) != 0) {
+        return false;
+    }
+    if (eps) {
+        std::memcpy(eps, ggml_ext_op_attributes(node), sizeof(float));
+    }
+    return true;
+}
+
 bool sd_ggml_valid_convrot_group(int group) {
     return group == 1 || group == 4 || group == 16 || group == 64 || group == 256;
 }

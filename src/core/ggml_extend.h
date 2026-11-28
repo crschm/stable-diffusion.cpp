@@ -318,6 +318,10 @@ ggml_tensor* ggml_ext_window_attn(GGMLRunnerContext* runner_ctx,
                                   const SDWindowAttentionParams& params);
 #endif
 
+// RMS norm of contiguous F32 x over ne3 (per position of ne0 * ne1 * ne2), times
+// gamma (ne3 values). Returns nullptr when the backend has no kernel for it.
+ggml_tensor* ggml_ext_rms_norm_outer(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* gamma, float eps);
+
 // x: F32 [head_dim, heads, tokens, batch], pe: F32 [2, 2, rot_dim/2, tokens].
 // Returns [head_dim, tokens, heads*batch]; channels beyond rot_dim are unchanged.
 ggml_tensor* ggml_ext_rope_apply(GGMLRunnerContext* runner_ctx,

@@ -1212,6 +1212,23 @@ ggml_tensor* ggml_ext_window_attn(GGMLRunnerContext* runner_ctx,
 
 #endif
 
+ggml_tensor* ggml_ext_rms_norm_outer(GGMLRunnerContext* runner_ctx, ggml_tensor* x, ggml_tensor* gamma, float eps) {
+#ifndef SD_USE_UPSTREAM_GGML
+    auto backend = runner_ctx->backend;
+    if (backend == nullptr || x->type != GGML_TYPE_F32 || gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(gamma) ||
+        ggml_nelements(gamma) != x->ne[3]) {
+        return nullptr;
+    }
+    sd_ggml_register_extensions(backend);
+    ggml_tensor* inputs[] = {ggml_is_contiguous(x) ? x : ggml_cont(runner_ctx->ggml_ctx, x), gamma};
+    auto out              = ggml_ext_op_create(runner_ctx->ggml_ctx, sd_ggml_rms_norm_outer_op(), inputs, 2, &eps);
+    return out && ggml_backend_supports_op(backend, out) ? out : nullptr;
+#else
+    (void)runner_ctx, (void)x, (void)gamma, (void)eps;
+    return nullptr;
+#endif
+}
+
 ggml_tensor* ggml_ext_rope_apply(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* x,
                                  ggml_tensor* pe,

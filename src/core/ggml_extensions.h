@@ -55,6 +55,14 @@ ggml_ext_op_t sd_ggml_conv2d_op();
 
 bool sd_ggml_conv2d_describe(const ggml_tensor* node, SDConv2DAttributes* attributes);
 
+// sd.rms_norm_outer: RMS norm over the outermost dimension (ne3) for every
+// position of ne0 * ne1 * ne2, times gamma (ne3 values): the Wan VAE's channel
+// norm without transposing [W, H, T, C] twice. x F32 contiguous, gamma F32
+// contiguous, attribute: float eps.
+ggml_ext_op_t sd_ggml_rms_norm_outer_op();
+
+bool sd_ggml_rms_norm_outer_describe(const ggml_tensor* node, float* eps);
+
 struct SDI8Attributes {
     int64_t shape[3];
     int32_t group_size;
