@@ -228,10 +228,20 @@ namespace sd_metal {
             if (e.linear && !scratch(packed_size(k, rows), packed))
                 return GGML_STATUS_FAILED;
             QuantParams p = {k, rows, uint32_t(e.group), 0, uint64_t(k) * ((uint64_t(rows) + 3) / 4 * 4)};
-            if (!(nnc.use && e.linear)) {
-                // Rows past `rows` (padding to a multiple of 4) stay defined.
+            // Rows past `rows` (padding to a multiple of 4) stay defined. The
+            // quantizers write every row and row scale themselves, so only the
+            // padding rows and their scale slots are cleared (nothing when
+            // rows % 4 == 0), not the whole packed tensor: that was a full extra
+            // write of it per quantization.
+            const uint64_t padded = (uint64_t(rows) + 3) / 4 * 4;
+            if (!(nnc.use && e.linear) && padded != rows) {
+                const size_t extent = e.linear ? packed_size(k, rows) : ggml_nbytes(e.node);
+                const size_t first  = size_t(k) * rows;
+                const size_t scales = size_t(p.scale_offset) + size_t(rows) * sizeof(float);
                 id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
-                [clear fillBuffer:(id<MTLBuffer>)packed.buffer range:NSMakeRange(packed.offset, e.linear ? packed_size(k, rows) : ggml_nbytes(e.node)) value:0];
+                [clear fillBuffer:(id<MTLBuffer>)packed.buffer range:NSMakeRange(packed.offset + first, size_t(p.scale_offset) - first) value:0];
+                if (extent > scales)
+                    [clear fillBuffer:(id<MTLBuffer>)packed.buffer range:NSMakeRange(packed.offset + scales, extent - scales) value:0];
                 [clear endEncoding];
             }
             if (rotate) {
