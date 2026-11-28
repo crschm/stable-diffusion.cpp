@@ -355,6 +355,30 @@ namespace WAN {
             int64_t H = x->ne[1];
             int64_t W = x->ne[0];
 
+            if (first_chunk && T == 1 && factor_s == 2 && (factor_t == 1 || factor_t == 2)) {
+                // A single first frame keeps only the last temporal copy, so the shortcut is a
+                // gather (as Draw Things builds it): equal channels upsample, a halving with
+                // temporal factor 2 keeps the odd channels, one without makes each channel pair
+                // the top and bottom row of a 2x2 block. Saves the repeated concat, three
+                // transposing copies of twice the output and the slice.
+                auto c = ctx->ggml_ctx;
+                if (C == out_channels) {
+                    return ggml_upscale(c, x, 2, GGML_SCALE_MODE_NEAREST);
+                }
+                if (C == 2 * out_channels && factor_t == 2) {
+                    auto pairs = ggml_reshape_3d(c, x, W * H, 2, out_channels);
+                    auto odd   = ggml_view_3d(c, pairs, W * H, 1, out_channels, pairs->nb[1], pairs->nb[2], pairs->nb[1]);
+                    odd        = ggml_reshape_4d(c, ggml_cont(c, odd), W, H, 1, out_channels);
+                    return ggml_upscale(c, odd, 2, GGML_SCALE_MODE_NEAREST);
+                }
+                if (C == 2 * out_channels && factor_t == 1) {
+                    auto pairs = ggml_reshape_4d(c, x, W, H, 2, out_channels);
+                    auto rows  = ggml_cont(c, ggml_permute(c, pairs, 0, 2, 1, 3));  // [W, 2, H, OC]: row 2y + j
+                    rows       = ggml_reshape_4d(c, rows, W, 2 * H, 1, out_channels);
+                    return ggml_interpolate(c, rows, 2 * W, 2 * H, 1, out_channels, GGML_SCALE_MODE_NEAREST);
+                }
+            }
+
             auto x_ = x;
             for (int64_t i = 1; i < repeats; i++) {
                 x = ggml_concat(ctx->ggml_ctx, x, x_, 2);
