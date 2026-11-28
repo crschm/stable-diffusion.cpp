@@ -77,6 +77,11 @@ typedef struct {
 // Pipelines are created on first use of a shape and cached in the context.
 int nnck_int8_matmul_plan_get(nnck_context* context, const nnck_int8_matmul_params* params, nnck_int8_matmul_plan* plan);
 
+// Scratch bytes the plan of params needs besides the activation codes and
+// scales (the small-M partials), without creating pipelines; 0 if the shape
+// is unsupported or needs none.
+size_t nnck_int8_matmul_scratch_bytes(const nnck_int8_matmul_params* params);
+
 // Only the activation quantizer of NAInt8MatMul (same buffers as
 // nnck_int8_matmul_plan.quantize), for activations shared by several matmuls.
 int nnck_int8_quantize_get(nnck_context* context, uint32_t M, uint32_t K, uint32_t io, uint8_t hadamard256, nnck_dispatch* dispatch);

@@ -439,7 +439,9 @@ endif()
 set(SD_BACKEND_REGISTRATIONS)
 if (SD_METAL AND NOT SD_USE_UPSTREAM_GGML)
     add_subdirectory(src/core/metal)
-    target_link_libraries(${SD_LIB} PRIVATE "-framework Foundation" "-framework Metal")
+    # INT8 matmul of libccv/nnc on the Neural Accelerators (third_party/nnc-kernels).
+    add_subdirectory(third_party/nnc-kernels)
+    target_link_libraries(${SD_LIB} PRIVATE "-framework Foundation" "-framework Metal" nnc_kernels)
     list(APPEND SD_BACKEND_REGISTRATIONS sd_ggml_register_metal_i8 sd_ggml_register_metal_im2col sd_ggml_register_metal_copy sd_ggml_register_metal_rope)
 endif()
 if (NOT SD_USE_UPSTREAM_GGML AND (SD_CUDA OR SD_HIPBLAS OR SD_MUSA))
@@ -491,6 +493,11 @@ set_target_properties(${SD_LIB} PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
 
+
+option(SD_BUILD_INT8_LINEAR_CHECK "sd: build the INT8 linear check and timing tool" OFF)
+if (SD_BUILD_INT8_LINEAR_CHECK)
+    add_subdirectory(tools/int8-linear-check)
+endif()
 
 if (SD_BUILD_EXAMPLES)
     add_subdirectory(examples)

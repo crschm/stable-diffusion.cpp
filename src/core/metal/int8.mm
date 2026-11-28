@@ -6,9 +6,13 @@
 #import <Metal/Metal.h>
 
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <vector>
+
+#include "nnc_kernels.h"
 
 namespace sd_metal {
 
@@ -23,8 +27,13 @@ namespace sd_metal {
         id<MTLComputePipelineState> lora_quant   = nil;
         ggml_ext_metal_buffer_fn buffer          = nullptr;
         ggml_ext_metal_submit_fn submit          = nullptr;
+        // NAInt8MatMul of libccv/nnc (third_party/nnc-kernels) on GPUs with
+        // Neural Accelerators; null elsewhere or with SD_METAL_NNC_INT8=0.
+        nnck_context* nnc = nullptr;
 
         ~Kernels() {
+            if (nnc)
+                nnck_context_destroy(nnc);
             [rotate release];
             [quantize release];
             [multiply release];
@@ -105,7 +114,42 @@ namespace sd_metal {
         return aligned(size_t(k) * ((rows + 3) / 4 * 4) + rows * sizeof(float));
     }
 
-    static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void*) {
+    // Path through NAInt8MatMul: the activation quantizer (with the
+    // Hadamard-256 rotation fused for group 256) and the INT8 matmul. Other
+    // ConvRot groups keep sd.cpp's rotation kernel in front of the quantizer.
+    // A linear without weight scales keeps sd.cpp's kernel.
+    struct NNCPath {
+        bool use = false;
+        bool fused_rotation = false;
+        nnck_int8_matmul_plan plan = {};
+    };
+
+    static NNCPath nnc_path(Kernels* kernels, const ggml_tensor* node, bool linear, const SDI8Operation& op, int group) {
+        NNCPath path;
+        if (!kernels->nnc)
+            return path;
+        const auto* input = linear ? op.input : node->src[0];
+        const auto k      = uint32_t(input->ne[0]);
+        const auto rows   = uint32_t(linear ? ggml_nrows(node) : ggml_nrows(input));
+        path.fused_rotation = input->type == GGML_TYPE_F32 && group == 256;
+        if (linear) {
+            if (!op.weight_scale)
+                return path;
+            const nnck_int8_matmul_params params = {rows, uint32_t(node->ne[0]), k, NNCK_IO_FP32, uint8_t(op.bias ? 1 : 0), uint8_t(path.fused_rotation)};
+            path.use = nnck_int8_matmul_plan_get(kernels->nnc, &params, &path.plan) != 0;
+        } else {
+            path.use = nnck_int8_quantize_get(kernels->nnc, rows, k, NNCK_IO_FP32, uint8_t(path.fused_rotation), &path.plan.quantize) != 0;
+        }
+        return path;
+    }
+
+    static void dispatch(id<MTLComputeCommandEncoder> encoder, const nnck_dispatch& d) {
+        [encoder setComputePipelineState:(id<MTLComputePipelineState>)d.pipeline];
+        [encoder dispatchThreadgroups:MTLSizeMake(d.threadgroups[0], d.threadgroups[1], d.threadgroups[2])
+                threadsPerThreadgroup:MTLSizeMake(d.threads[0], d.threads[1], d.threads[2])];
+    }
+
+    static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void* user_data) {
         auto* node = nodes[0];
         SDI8Operation op;
         const bool linear  = sd_ggml_i8_describe(node, &op);
@@ -125,6 +169,12 @@ namespace sd_metal {
                 *bytes += aligned(ggml_nbytes(input));
             if (linear)
                 *bytes += packed_size(input->ne[0], rows);
+        }
+        // Host state only here: the size without compiling pipelines.
+        if (linear && static_cast<Kernels*>(user_data)->nnc && op.weight_scale) {
+            const nnck_int8_matmul_params params = {uint32_t(rows), uint32_t(node->ne[0]), uint32_t(input->ne[0]), NNCK_IO_FP32,
+                                                    uint8_t(op.bias ? 1 : 0), uint8_t(input->type == GGML_TYPE_F32 && group == 256)};
+            *bytes += aligned(nnck_int8_matmul_scratch_bytes(&params));
         }
         return GGML_STATUS_SUCCESS;
     }
@@ -162,18 +212,27 @@ namespace sd_metal {
         if (output_scratch && !scratch(output_scratch, output))
             return GGML_STATUS_FAILED;
 
+        auto nnc = nnc_path(kernels, e.node, e.linear, e.op, e.group);
+        // The unrotated quantizer reads rows as float4 when k % 4 == 0.
+        if (nnc.use && input->type == GGML_TYPE_F32 && e.group <= 1 && k % 4 == 0 && x.offset % 16 != 0)
+            nnc.use = false;
+
         if (input->type == GGML_TYPE_F32) {
             rotated = x;
-            if (e.group > 1 && !scratch(ggml_nbytes(input), rotated))
+            const bool rotate = e.group > 1 && !(nnc.use && nnc.fused_rotation);
+            if (rotate && !scratch(ggml_nbytes(input), rotated))
                 return GGML_STATUS_FAILED;
             packed = output;
             if (e.linear && !scratch(packed_size(k, rows), packed))
                 return GGML_STATUS_FAILED;
-            QuantParams p                   = {k, rows, uint32_t(e.group), 0, uint64_t(k) * ((uint64_t(rows) + 3) / 4 * 4)};
-            id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
-            [clear fillBuffer:(id<MTLBuffer>)packed.buffer range:NSMakeRange(packed.offset, e.linear ? packed_size(k, rows) : ggml_nbytes(e.node)) value:0];
-            [clear endEncoding];
-            if (e.group > 1) {
+            QuantParams p = {k, rows, uint32_t(e.group), 0, uint64_t(k) * ((uint64_t(rows) + 3) / 4 * 4)};
+            if (!(nnc.use && e.linear)) {
+                // Rows past `rows` (padding to a multiple of 4) stay defined.
+                id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
+                [clear fillBuffer:(id<MTLBuffer>)packed.buffer range:NSMakeRange(packed.offset, e.linear ? packed_size(k, rows) : ggml_nbytes(e.node)) value:0];
+                [clear endEncoding];
+            }
+            if (rotate) {
                 id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
                 [encoder setComputePipelineState:kernels->rotate];
                 set_buffer(encoder, x, 0);
@@ -183,16 +242,23 @@ namespace sd_metal {
                         threadsPerThreadgroup:MTLSizeMake(e.group, 1, 1)];
                 [encoder endEncoding];
             }
-            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-            [encoder setComputePipelineState:kernels->quantize];
-            set_buffer(encoder, rotated, 0);
-            set_buffer(encoder, packed, 1);
-            [encoder setBytes:&p length:sizeof(p) atIndex:2];
-            [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [encoder endEncoding];
-            x  = packed;
             xs = packed;
             xs.offset += p.scale_offset;
+            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+            if (nnc.use) {
+                set_buffer(encoder, rotated, 0);
+                set_buffer(encoder, packed, 1);
+                set_buffer(encoder, xs, 2);
+                dispatch(encoder, nnc.plan.quantize);
+            } else {
+                [encoder setComputePipelineState:kernels->quantize];
+                set_buffer(encoder, rotated, 0);
+                set_buffer(encoder, packed, 1);
+                [encoder setBytes:&p length:sizeof(p) atIndex:2];
+                [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            [encoder endEncoding];
+            x = packed;
         } else if (e.op.packed) {
             xs = x;
             xs.offset += size_t(k) * ((uint64_t(rows) + 3) / 4 * 4);
@@ -227,19 +293,51 @@ namespace sd_metal {
                 return GGML_STATUS_FAILED;
             if (e.op.bias && !bind_tensor(kernels, e.op.bias, bias))
                 return GGML_STATUS_FAILED;
-            MatParams p                          = {k, uint32_t(e.node->ne[0]), rows, uint32_t((e.op.weight_scale ? 1 : 0) | (e.op.bias ? 2 : 0))};
-            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-            [encoder setComputePipelineState:kernels->multiply_mpp ? kernels->multiply_mpp : kernels->multiply];
-            set_buffer(encoder, w, 0);
-            set_buffer(encoder, x, 1);
-            set_buffer(encoder, xs, 2);
-            set_buffer(encoder, ws, 3);
-            set_buffer(encoder, bias, 4);
-            set_buffer(encoder, output, 5);
-            [encoder setBytes:&p length:sizeof(p) atIndex:6];
-            [encoder dispatchThreadgroups:MTLSizeMake((p.n + 31) / 32, (rows + 31) / 32, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            [encoder endEncoding];
+            if (nnc.use) {
+                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+                if (!nnc.plan.small_m) {
+                    set_buffer(encoder, x, 0);
+                    set_buffer(encoder, w, 1);
+                    set_buffer(encoder, output, 2);
+                    set_buffer(encoder, xs, 3);
+                    set_buffer(encoder, ws, 4);
+                    if (e.op.bias)
+                        set_buffer(encoder, bias, 5);
+                    dispatch(encoder, nnc.plan.matmul);
+                } else {
+                    ggml_ext_metal_buffer partials;
+                    if (!scratch(nnc.plan.partials_bytes, partials)) {
+                        [encoder endEncoding];
+                        return GGML_STATUS_FAILED;
+                    }
+                    set_buffer(encoder, w, 0);
+                    set_buffer(encoder, x, 1);
+                    set_buffer(encoder, partials, 2);
+                    dispatch(encoder, nnc.plan.matmul);
+                    set_buffer(encoder, partials, 0);
+                    set_buffer(encoder, output, 1);
+                    set_buffer(encoder, xs, 2);
+                    set_buffer(encoder, ws, 3);
+                    if (e.op.bias)
+                        set_buffer(encoder, bias, 4);
+                    dispatch(encoder, nnc.plan.reduce);
+                }
+                [encoder endEncoding];
+            } else {
+                MatParams p                          = {k, uint32_t(e.node->ne[0]), rows, uint32_t((e.op.weight_scale ? 1 : 0) | (e.op.bias ? 2 : 0))};
+                id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+                [encoder setComputePipelineState:kernels->multiply_mpp ? kernels->multiply_mpp : kernels->multiply];
+                set_buffer(encoder, w, 0);
+                set_buffer(encoder, x, 1);
+                set_buffer(encoder, xs, 2);
+                set_buffer(encoder, ws, 3);
+                set_buffer(encoder, bias, 4);
+                set_buffer(encoder, output, 5);
+                [encoder setBytes:&p length:sizeof(p) atIndex:6];
+                [encoder dispatchThreadgroups:MTLSizeMake((p.n + 31) / 32, (rows + 31) / 32, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [encoder endEncoding];
+            }
         }
         if (output_scratch) {
             id<MTLBlitCommandEncoder> copy = [command blitCommandEncoder];
@@ -369,7 +467,12 @@ void sd_ggml_register_metal_i8(ggml_backend_dev_t device) {
             return;
         }
         kernels->multiply_mpp = tensor_multiply(metal);
-        if (kernels->multiply_mpp) {
+        const char* nnc_switch = std::getenv("SD_METAL_NNC_INT8");
+        if (!nnc_switch || std::strcmp(nnc_switch, "0") != 0)
+            kernels->nnc = nnck_context_create(metal);
+        if (kernels->nnc) {
+            NSLog(@"sd.cpp Metal INT8: using nnc NAInt8MatMul on the Neural Accelerators (%u GPU cores)", nnck_context_core_count(kernels->nnc));
+        } else if (kernels->multiply_mpp) {
             NSLog(@"sd.cpp Metal INT8: using TensorOps INT8 x INT8 -> INT32");
         }
         ggml_ext_kernel_desc desc = {};

@@ -180,6 +180,13 @@ extern "C" int nnck_int8_matmul_plan_get(nnck_context* context, const nnck_int8_
     return 1;
 }
 
+extern "C" size_t nnck_int8_matmul_scratch_bytes(const nnck_int8_matmul_params* params) {
+    NAInt8MatMulDescriptor desc;
+    if (!params || !describe(params->M, params->N, params->K, params->io, params->bias != 0, params->hadamard256 != 0, &desc) || !use_small_m(desc))
+        return 0;
+    return small_m_descriptor(desc).scratchOffsets().total;
+}
+
 extern "C" int nnck_int8_quantize_get(nnck_context* context, uint32_t M, uint32_t K, uint32_t io, uint8_t hadamard256, nnck_dispatch* dispatch) {
     // The quantizer reads only M and K. N = K picks the library of a square
     // matmul; its matmul pipeline is compiled alongside and stays unused.
