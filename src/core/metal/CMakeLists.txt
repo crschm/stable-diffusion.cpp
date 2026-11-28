@@ -9,7 +9,7 @@ configure_file(int8_source.h.in "${CMAKE_CURRENT_BINARY_DIR}/int8_source.h" @ONL
 configure_file(im2col_source.h.in "${CMAKE_CURRENT_BINARY_DIR}/im2col_source.h" @ONLY)
 configure_file(copy_source.h.in "${CMAKE_CURRENT_BINARY_DIR}/copy_source.h" @ONLY)
 configure_file(rope_source.h.in "${CMAKE_CURRENT_BINARY_DIR}/rope_source.h" @ONLY)
-target_sources(${SD_LIB} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/int8.mm" "${CMAKE_CURRENT_SOURCE_DIR}/im2col.mm" "${CMAKE_CURRENT_SOURCE_DIR}/copy.mm" "${CMAKE_CURRENT_SOURCE_DIR}/rope.mm" "${CMAKE_CURRENT_SOURCE_DIR}/attention.mm")
+target_sources(${SD_LIB} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/int8.mm" "${CMAKE_CURRENT_SOURCE_DIR}/im2col.mm" "${CMAKE_CURRENT_SOURCE_DIR}/copy.mm" "${CMAKE_CURRENT_SOURCE_DIR}/rope.mm" "${CMAKE_CURRENT_SOURCE_DIR}/attention.mm" "${CMAKE_CURRENT_SOURCE_DIR}/conv2d.mm")
 target_compile_options(${SD_LIB} PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fno-objc-arc>")
 target_include_directories(${SD_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(${SD_LIB} PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON)

@@ -455,9 +455,6 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
                               bool circular_y,
                               float scale) {
     auto ctx = runner_ctx->ggml_ctx;
-    if (scale != 1.f) {
-        x = ggml_ext_scale(runner_ctx, x, scale);
-    }
     if (w->ne[2] != x->ne[2] && ggml_n_dims(w) == 2) {
         w = ggml_reshape_4d(ctx, w, 1, 1, w->ne[0], w->ne[1]);
     }
@@ -466,6 +463,24 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
         x  = ggml_ext_pad_ext(runner_ctx, x, p0, p0, p1, p1, 0, 0, 0, 0, circular_x, circular_y);
         p0 = 0;
         p1 = 0;
+    }
+#ifndef SD_USE_UPSTREAM_GGML
+    // One backend kernel for scale, convolution, unscale and bias where the backend has one
+    // (Metal: MPSGraph convolution2D); otherwise im2col + matmul or the direct kernel below.
+    if (!direct && runner_ctx->backend != nullptr && x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16 &&
+        w->ne[2] == x->ne[2] && ggml_is_contiguous(w) &&
+        (b == nullptr || (b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && ggml_nelements(b) == w->ne[3]))) {
+        sd_ggml_register_extensions(runner_ctx->backend);
+        SDConv2DAttributes attributes = {s0, s1, p0, p1, d0, d1, scale, b != nullptr ? 1 : 0};
+        ggml_tensor* inputs[]         = {ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), w, b};
+        auto out                      = ggml_ext_op_create(ctx, sd_ggml_conv2d_op(), inputs, b != nullptr ? 3 : 2, &attributes);
+        if (out && ggml_backend_supports_op(runner_ctx->backend, out)) {
+            return out;
+        }
+    }
+#endif
+    if (scale != 1.f) {
+        x = ggml_ext_scale(runner_ctx, x, scale);
     }
 
     if (direct) {

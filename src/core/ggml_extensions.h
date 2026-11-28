@@ -41,6 +41,20 @@ bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormPara
 ggml_ext_op_t sd_ggml_swiglu_bias_op();
 bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node);
 
+// sd.conv2d: y = conv2d(x * scale, w) / scale + bias, groups 1. Inputs x F32
+// [IW, IH, IC, N] contiguous, w F16 [KW, KH, IC, OC] contiguous, optional
+// bias F32 with OC elements. Output F32 [OW, OH, OC, N]. Backends without a
+// kernel decline it and ggml_ext_conv_2d builds im2col + matmul instead.
+struct SDConv2DAttributes {
+    int32_t s0, s1, p0, p1, d0, d1;
+    float scale;
+    int32_t bias;
+};
+
+ggml_ext_op_t sd_ggml_conv2d_op();
+
+bool sd_ggml_conv2d_describe(const ggml_tensor* node, SDConv2DAttributes* attributes);
+
 struct SDI8Attributes {
     int64_t shape[3];
     int32_t group_size;

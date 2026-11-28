@@ -258,6 +258,64 @@ bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node) {
            swiglu_bias_infer(node->src, 2, nullptr, &out) && node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
 }
 
+static bool conv2d_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if ((count != 2 && count != 3) || !attributes) {
+        return false;
+    }
+    SDConv2DAttributes a;
+    std::memcpy(&a, attributes, sizeof(a));
+    const auto* x = inputs[0];
+    const auto* w = inputs[1];
+    const auto* b = count == 3 ? inputs[2] : nullptr;
+    if (!x || !w || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F16 || !ggml_is_contiguous(x) || !ggml_is_contiguous(w) ||
+        w->ne[2] != x->ne[2] || a.s0 <= 0 || a.s1 <= 0 || a.d0 <= 0 || a.d1 <= 0 || a.p0 < 0 || a.p1 < 0 ||
+        (a.bias != 0) != (b != nullptr) || !(a.scale > 0.f)) {
+        return false;
+    }
+    if (b && (b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || ggml_nelements(b) != w->ne[3])) {
+        return false;
+    }
+    const int64_t ow = (x->ne[0] + 2 * a.p0 - a.d0 * (w->ne[0] - 1) - 1) / a.s0 + 1;
+    const int64_t oh = (x->ne[1] + 2 * a.p1 - a.d1 * (w->ne[1] - 1) - 1) / a.s1 + 1;
+    if (ow <= 0 || oh <= 0) {
+        return false;
+    }
+    out->type  = GGML_TYPE_F32;
+    out->ne[0] = ow;
+    out->ne[1] = oh;
+    out->ne[2] = w->ne[3];
+    out->ne[3] = x->ne[3];
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_conv2d_op() {
+    static const ggml_ext_op_t op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.conv2d.v1", sizeof(SDConv2DAttributes), conv2d_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_conv2d_describe(const ggml_tensor* node, SDConv2DAttributes* attributes) {
+    if (!node || ggml_ext_op_get(node) != sd_ggml_conv2d_op() || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node)) {
+        return false;
+    }
+    const void* attrs = ggml_ext_op_attributes(node);
+    SDConv2DAttributes a;
+    std::memcpy(&a, attrs, sizeof(a));
+    ggml_tensor* inputs[] = {node->src[0], node->src[1], node->src[2]};
+    ggml_ext_tensor_desc out;
+    if (!conv2d_infer(inputs, a.bias ? 3 : 2, attrs, &out) || std::memcmp(out.ne, node->ne, sizeof(out.ne)) != 0) {
+        return false;
+    }
+    if (attributes) {
+        *attributes = a;
+    }
+    return true;
+}
+
 bool sd_ggml_valid_convrot_group(int group) {
     return group == 1 || group == 4 || group == 16 || group == 64 || group == 256;
 }
