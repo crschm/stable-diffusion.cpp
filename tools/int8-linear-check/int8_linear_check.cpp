@@ -14,7 +14,7 @@
 // The GPU kernel is chosen by sd.cpp at registration: nnc NAInt8MatMul on
 // Neural Accelerators, unless SD_METAL_NNC_INT8=0 (then sd.cpp's own kernel).
 //
-// Usage: int8-linear-check check|time [reps] [case index] [--group G] [--rows M]
+// Usage: int8-linear-check check|time [reps] [case index] [--group G] [--rows M] [--bias]
 #include "core/ggml_extensions.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -60,6 +60,7 @@ namespace {
         std::vector<float> x;       // [n][k]
         std::vector<int8_t> w;      // [m][k], rotated weights quantized per row
         std::vector<float> wscale;  // [m]
+        std::vector<float> bias;    // [m]
     };
 
     // Rotated Gaussian weights quantized per row (max / 127), as the ConvRot
@@ -77,6 +78,9 @@ namespace {
                 d.x[size_t(r) * c.k + i] = normal(rng) * outlier[i];
         d.w.resize(size_t(c.m) * c.k);
         d.wscale.resize(c.m);
+        d.bias.resize(c.m);
+        for (auto& b : d.bias)
+            b = normal(rng) * 0.1f;
         std::vector<float> row(c.k);
         for (int64_t o = 0; o < c.m; ++o) {
             float amax = 0;
@@ -96,30 +100,35 @@ namespace {
         ggml_context* ctx           = nullptr;
         ggml_backend_buffer_t data  = nullptr;
         ggml_gallocr_t allocator    = nullptr;
-        ggml_tensor *x, *w, *ws;
+        ggml_tensor *x, *w, *ws, *b = nullptr;
         ggml_tensor* packed         = nullptr;
         ggml_tensor* y              = nullptr;  // linear on the packed input
         ggml_tensor* fused          = nullptr;  // linear on the F32 input
         ggml_cgraph *g_convrot, *g_packed, *g_fused;
 
-        Graph(ggml_backend_t backend, const Case& c, const Data& d, int group) {
+        Graph(ggml_backend_t backend, const Case& c, const Data& d, int group, bool bias) {
             ggml_init_params params = {ggml_tensor_overhead() * 32 + ggml_graph_overhead() * 4, nullptr, true};
             ctx                     = ggml_init(params);
             x                       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.k, c.n);
             w                       = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, c.k, c.m);
             ws                      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.m);
-            data                    = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            if (bias)
+                b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.m);
+            data = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            if (b)
+                ggml_backend_tensor_set(b, d.bias.data(), 0, ggml_nbytes(b));
             ggml_backend_tensor_set(x, d.x.data(), 0, ggml_nbytes(x));
             ggml_backend_tensor_set(w, d.w.data(), 0, ggml_nbytes(w));
             ggml_backend_tensor_set(ws, d.wscale.data(), 0, ggml_nbytes(ws));
             int32_t g             = group;
             packed                = ggml_ext_op_create(ctx, sd_ggml_convrot_op(), &x, 1, &g);
-            SDI8Attributes pattr  = {{c.n, 1, 1}, group, SD_I8_PACKED | SD_I8_WEIGHT_SCALE};
-            ggml_tensor* pin[3]   = {w, packed, ws};
-            y                     = ggml_ext_op_create(ctx, sd_ggml_i8_op(), pin, 3, &pattr);
-            SDI8Attributes fattr  = {{c.n, 1, 1}, group, SD_I8_WEIGHT_SCALE};
-            ggml_tensor* fin[3]   = {w, x, ws};
-            fused                 = ggml_ext_op_create(ctx, sd_ggml_i8_op(), fin, 3, &fattr);
+            const int bias_flag   = b ? SD_I8_BIAS : 0;
+            SDI8Attributes pattr  = {{c.n, 1, 1}, group, SD_I8_PACKED | SD_I8_WEIGHT_SCALE | bias_flag};
+            ggml_tensor* pin[4]   = {w, packed, ws, b};
+            y                     = ggml_ext_op_create(ctx, sd_ggml_i8_op(), pin, b ? 4 : 3, &pattr);
+            SDI8Attributes fattr  = {{c.n, 1, 1}, group, SD_I8_WEIGHT_SCALE | bias_flag};
+            ggml_tensor* fin[4]   = {w, x, ws, b};
+            fused                 = ggml_ext_op_create(ctx, sd_ggml_i8_op(), fin, b ? 4 : 3, &fattr);
             if (!packed || !y || !fused) {
                 fprintf(stderr, "op create failed\n");
                 std::exit(2);
@@ -175,7 +184,7 @@ namespace {
 
     // FP64 product of the unquantized (rotated) activations and the
     // dequantized weights for one row.
-    void reference_row(const Case& c, const Data& d, int group, int64_t row, std::vector<double>& out) {
+    void reference_row(const Case& c, const Data& d, int group, bool bias, int64_t row, std::vector<double>& out) {
         std::vector<float> v(d.x.begin() + row * c.k, d.x.begin() + (row + 1) * c.k);
         if (group > 1)
             for (int64_t base = 0; base < c.k; base += group)
@@ -186,14 +195,14 @@ namespace {
             const int8_t* wr = d.w.data() + o * c.k;
             for (int64_t i = 0; i < c.k; ++i)
                 sum += double(v[i]) * wr[i];
-            out[o] = sum * d.wscale[o];
+            out[o] = sum * d.wscale[o] + (bias ? d.bias[o] : 0.0);
         }
     }
 
-    int check(const Case& c, int group, uint32_t seed) {
+    int check(const Case& c, int group, bool bias, uint32_t seed) {
         const Data d = make_data(c, seed);
         ggml_backend_t cpu = cpu_backend(), gpu = gpu_backend();
-        Graph gc(cpu, c, d, group), gg(gpu, c, d, group);
+        Graph gc(cpu, c, d, group, bias), gg(gpu, c, d, group, bias);
         const double t0 = now_us();
         if (!gc.run(cpu, gc.g_packed)) {
             printf("CPU graph failed\n");
@@ -250,15 +259,15 @@ namespace {
         const int64_t samples = std::min<int64_t>(c.n, 16);
         for (int64_t s = 0; s < samples; ++s) {
             const int64_t r = samples > 1 ? s * (c.n - 1) / (samples - 1) : 0;
-            reference_row(c, d, group, r, exact);
+            reference_row(c, d, group, bias, r, exact);
             for (int64_t o = 0; o < c.m; ++o) {
                 const double diff = ref[size_t(r) * c.m + o] - exact[o];
                 q_sq += diff * diff;
                 q_ref += exact[o] * exact[o];
             }
         }
-        printf("CHECK %-30s m=%lld n=%lld k=%lld group=%d  max_abs=%.3e mean_abs=%.3e max_abs/max|ref|=%.3e rel_l2=%.3e max_row_rel_l2=%.3e differing=%.4f%%  codes_differing=%zu/%zu (by >1: %zu) max_scale_rel=%.2e  quant_rel_l2(cpu vs fp64)=%.3e  cpu %.1f s\n",
-               c.name, (long long)c.m, (long long)c.n, (long long)c.k, group, max_abs, sum_abs / count, max_abs / ref_max,
+        printf("CHECK %-30s m=%lld n=%lld k=%lld group=%d bias=%d  max_abs=%.3e mean_abs=%.3e max_abs/max|ref|=%.3e rel_l2=%.3e max_row_rel_l2=%.3e differing=%.4f%%  codes_differing=%zu/%zu (by >1: %zu) max_scale_rel=%.2e  quant_rel_l2(cpu vs fp64)=%.3e  cpu %.1f s\n",
+               c.name, (long long)c.m, (long long)c.n, (long long)c.k, group, int(bias), max_abs, sum_abs / count, max_abs / ref_max,
                std::sqrt(sum_sq_diff / sum_sq_ref), max_rel_row, 100.0 * differing / count, code_diff, size_t(c.n) * c.k, code_far, scale_rel,
                std::sqrt(q_sq / q_ref), (t1 - t0) / 1e6);
         fflush(stdout);
@@ -288,7 +297,7 @@ namespace {
         return times[times.size() / 2];
     }
 
-    int time_case(ggml_backend_t gpu, const Case& c, int group, int reps) {
+    int time_case(ggml_backend_t gpu, const Case& c, int group, bool bias, int reps) {
         const Data d = make_data(c, 7);
         const double flop = 2.0 * c.m * c.n * c.k;
         double clo, chi, plo, phi, flo, fhi;
@@ -297,15 +306,15 @@ namespace {
         // next graph grows and frees its buffer.
         double tc, tp, tf;
         {
-            Graph g(gpu, c, d, group);
+            Graph g(gpu, c, d, group, bias);
             tc = median_us(gpu, g, g.g_convrot, reps, &clo, &chi);
         }
         {
-            Graph g(gpu, c, d, group);
+            Graph g(gpu, c, d, group, bias);
             tp = median_us(gpu, g, g.g_packed, reps, &plo, &phi);
         }
         {
-            Graph g(gpu, c, d, group);
+            Graph g(gpu, c, d, group, bias);
             tf = median_us(gpu, g, g.g_fused, reps, &flo, &fhi);
         }
         if (tc < 0 || tp < 0 || tf < 0) {
@@ -323,16 +332,19 @@ namespace {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s check|time [reps] [case] [--group G] [--rows M]\n", argv[0]);
+        fprintf(stderr, "usage: %s check|time [reps] [case] [--group G] [--rows M] [--bias]\n", argv[0]);
         return 2;
     }
     const std::string mode = argv[1];
     int reps = 20, only = -1, group = 256;
+    bool bias = false;
     int64_t rows = 0;
     int positional = 0;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--group") && i + 1 < argc)
             group = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--bias"))
+            bias = true;
         else if (!std::strcmp(argv[i], "--rows") && i + 1 < argc)
             rows = std::atoll(argv[++i]);
         else if (positional++ == 0)
@@ -350,7 +362,7 @@ int main(int argc, char** argv) {
         Case c = cases[i];
         if (rows > 0 && c.n > 1)
             c.n = rows;
-        failures += mode == "check" ? check(c, group, 42 + uint32_t(i)) : time_case(gpu, c, group, reps);
+        failures += mode == "check" ? check(c, group, bias, 42 + uint32_t(i)) : time_case(gpu, c, group, bias, reps);
     }
     if (gpu)
         ggml_backend_free(gpu);
