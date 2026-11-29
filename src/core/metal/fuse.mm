@@ -13,8 +13,11 @@
 // sd.norm_mul_quantize.metal.v1: NORM -> MUL(row) -> quantize_i8_convrot(256)
 // for 4096 columns, the modulated LayerNorm in front of the q/k/v and MLP
 // input projections, without the F32 norm tensor.
+// sd.rms_mul_rope.metal.v1: RMS_NORM -> MUL(weight) -> sd.rope_apply for
+// 128-column heads with interleaved pairs, the q/k path in front of the nnc
+// attention, without the two F32 intermediates.
 // SD_METAL_FUSE=0 disables the registrations, SD_METAL_FUSE_OFF=<names>
-// single ones (comma list of concat, gated, swiglu, norm).
+// single ones (comma list of concat, gated, swiglu, norm, rope).
 #include "core/ggml_extensions.h"
 #include "ggml-ext-metal.h"
 #include "int8_source.h"
@@ -47,6 +50,7 @@ namespace sd_metal_fuse {
         id<MTLLibrary> fast                     = nil;  // default math, for the swiglu quantizer
         std::map<uint32_t, id<MTLComputePipelineState>> swiglu_quantize;
         id<MTLComputePipelineState> norm_quantize = nil;
+        id<MTLComputePipelineState> rms_rope      = nil;
         std::mutex mutex;
         ggml_ext_metal_buffer_fn buffer         = nullptr;
         ggml_ext_metal_submit_fn submit         = nullptr;
@@ -57,6 +61,7 @@ namespace sd_metal_fuse {
             for (auto& [k, pipeline] : swiglu_quantize)
                 [pipeline release];
             [norm_quantize release];
+            [rms_rope release];
             [fast release];
         }
     };
@@ -476,6 +481,96 @@ namespace sd_metal_fuse {
         return e.kernels->submit(context->backend, norm_quantize_encode, &e);
     }
 
+    // ---- RMS_NORM -> MUL(weight) -> sd.rope_apply, 128-column heads ----
+
+    struct RmsRopeParams {
+        uint32_t heads, tokens, batch, interleaved;
+        uint64_t x_nb1, x_nb2, x_nb3;
+        uint64_t pe_nb0, pe_nb1, pe_nb2, pe_nb3;
+        float eps;
+        uint32_t zero;
+    };
+
+    static int rms_rope_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void* user_data) {
+        if (!static_cast<Kernels*>(user_data)->rms_rope || first + 2 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)))
+            return 0;
+        const auto* rms  = node_at(graph, first);
+        const auto* mul  = node_at(graph, first + 1);
+        const auto* rope = node_at(graph, first + 2);
+        if (rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || mul->src[0] != rms || !sd_ggml_rope_describe(rope) ||
+            rope->src[0] != mul)
+            return 0;
+        int32_t interleaved;
+        std::memcpy(&interleaved, ggml_ext_op_attributes(rope), sizeof(interleaved));
+        const auto* x  = rms->src[0];
+        const auto* w  = mul->src[1];
+        const auto* pe = rope->src[1];
+        bool aligned   = true;
+        for (int i = 1; i < 4; ++i)
+            aligned = aligned && x->nb[i] % 16 == 0 && pe->nb[i] % sizeof(float) == 0;
+        return interleaved && x->type == GGML_TYPE_F32 && rms->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+                       x->ne[0] == 128 && x->nb[0] == sizeof(float) && aligned && ggml_is_contiguous(rms) &&
+                       ggml_are_same_shape(rms, mul) && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && ggml_nelements(w) == 128 &&
+                       pe->type == GGML_TYPE_F32 && pe->ne[0] == 2 && pe->ne[1] == 2 && pe->ne[2] == 64 && pe->ne[3] == x->ne[2] &&
+                       pe->nb[0] == sizeof(float) && rope->type == GGML_TYPE_F32 && ggml_is_contiguous(rope) &&
+                       fits_uint32(x->ne[1] * x->ne[2] * x->ne[3])
+                   ? 3
+                   : 0;
+    }
+
+    static ggml_status rms_rope_encode(void* command_buffer, void* user_data) {
+        auto& e         = *static_cast<Execution*>(user_data);
+        const auto* rms = e.nodes[0];
+        const auto* mul = e.nodes[1];
+        const auto* rope = e.nodes[2];
+        const auto* x   = rms->src[0];
+        const auto* w   = mul->src[1];
+        const auto* pe  = rope->src[1];
+        ggml_ext_metal_buffer bx, bw, bpe, bdst, target;
+        size_t x_bytes, w_bytes, pe_bytes, dst_bytes;
+        if (!bind_tensor(e.kernels, x, bx, x_bytes) || !bind_tensor(e.kernels, w, bw, w_bytes) ||
+            !bind_tensor(e.kernels, pe, bpe, pe_bytes) || !bind_tensor(e.kernels, rope, bdst, dst_bytes))
+            return GGML_STATUS_FAILED;
+        const bool alias = overlaps(bdst, dst_bytes, bx, x_bytes) || overlaps(bdst, dst_bytes, bw, w_bytes) ||
+                           overlaps(bdst, dst_bytes, bpe, pe_bytes);
+        target           = bdst;
+        if (alias && (!e.context->workspace || !e.kernels->buffer(e.context->workspace, 0, dst_bytes, &target)))
+            return GGML_STATUS_FAILED;
+        float eps;
+        std::memcpy(&eps, rms->op_params, sizeof(eps));
+        const RmsRopeParams p = {uint32_t(x->ne[1]), uint32_t(x->ne[2]), uint32_t(x->ne[3]), 1u,
+                                 uint64_t(x->nb[1]), uint64_t(x->nb[2]), uint64_t(x->nb[3]),
+                                 uint64_t(pe->nb[0]), uint64_t(pe->nb[1]), uint64_t(pe->nb[2]), uint64_t(pe->nb[3]), eps, 0};
+        const uint64_t rows                  = uint64_t(p.heads) * p.tokens * p.batch;
+        id<MTLCommandBuffer> command         = (id<MTLCommandBuffer>)command_buffer;
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:e.kernels->rms_rope];
+        [encoder setBuffer:(id<MTLBuffer>)bx.buffer offset:bx.offset atIndex:0];
+        [encoder setBuffer:(id<MTLBuffer>)bw.buffer offset:bw.offset atIndex:1];
+        [encoder setBuffer:(id<MTLBuffer>)bpe.buffer offset:bpe.offset atIndex:2];
+        [encoder setBuffer:(id<MTLBuffer>)target.buffer offset:target.offset atIndex:3];
+        [encoder setBytes:&p length:sizeof(p) atIndex:4];
+        [encoder dispatchThreadgroups:MTLSizeMake((rows + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+        if (alias) {
+            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+            [blit copyFromBuffer:(id<MTLBuffer>)target.buffer sourceOffset:target.offset
+                        toBuffer:(id<MTLBuffer>)bdst.buffer destinationOffset:bdst.offset size:ggml_nbytes(rope)];
+            [blit endEncoding];
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static ggml_status rms_rope_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int n_nodes, void*, void* user_data) {
+        Execution e = {context, nodes, n_nodes, static_cast<Kernels*>(user_data)};
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            NSLog(@"sd.cpp Metal fuse: rms-mul-rope fusion active");
+        }
+        return e.kernels->submit(context->backend, rms_rope_encode, &e);
+    }
+
 }  // namespace sd_metal_fuse
 
 void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
@@ -523,6 +618,13 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
             id<MTLFunction> function = [kernels->fast newFunctionWithName:@"sd_norm_mul_quantize_h256"];
             kernels->norm_quantize   = function ? [metal newComputePipelineStateWithFunction:function error:&error] : nil;
             [function release];
+            id<MTLFunction> rope_function = [kernels->fast newFunctionWithName:@"sd_rms_mul_rope_d128"];
+            kernels->rms_rope             = rope_function ? [metal newComputePipelineStateWithFunction:rope_function error:&error] : nil;
+            [rope_function release];
+            if (kernels->rms_rope && kernels->rms_rope.maxTotalThreadsPerThreadgroup < 256) {
+                [kernels->rms_rope release];
+                kernels->rms_rope = nil;
+            }
             if (kernels->norm_quantize && kernels->norm_quantize.maxTotalThreadsPerThreadgroup < 1024) {
                 NSLog(@"sd.cpp Metal fuse: norm-mul-quantize needs 1024 threads per threadgroup, has %lu", (unsigned long)kernels->norm_quantize.maxTotalThreadsPerThreadgroup);
                 [kernels->norm_quantize release];
@@ -564,6 +666,12 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
         desc.match   = norm_quantize_match;
         desc.execute = norm_quantize_execute;
         if (enabled("norm"))
+            GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        desc.name    = "sd.rms_mul_rope.metal.v1";
+        desc.op      = GGML_OP_RMS_NORM;
+        desc.match   = rms_rope_match;
+        desc.execute = rms_rope_execute;
+        if (enabled("rope"))
             GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         static std::vector<std::unique_ptr<Kernels>> registrations;
         registrations.push_back(std::move(kernels));

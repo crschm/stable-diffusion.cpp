@@ -277,3 +277,64 @@ kernel void sd_norm_mul_quantize_h256(device const char* src [[buffer(0)]],
     const int4 rounded = int4(rint(rotated * inv_scale));
     dst4[tid]          = char4(clamp(rounded, int4(-127), int4(127)));
 }
+
+// RMS_NORM -> MUL(weight) -> sd.rope_apply for heads of 128 columns: the q/k
+// normalization and rotary embedding in one pass, without the two F32
+// intermediates. One SIMD group per (head, token) row, four columns per lane:
+// the reduction is ggml's kernel_rms_norm_mul_f32_4 for ne00 = 128 (nth = 32)
+// and the rotation is rope.metal's (sd.rope_apply, compiled with safe math):
+// both products of each output are rounded apart before the sum.
+struct RmsRopeParams {
+    uint heads, tokens, batch, interleaved;
+    ulong x_nb1, x_nb2, x_nb3;
+    ulong pe_nb0, pe_nb1, pe_nb2, pe_nb3;
+    float eps;
+    uint zero;  // always 0: keeps rounded products (no contracted multiply-add)
+};
+
+static inline float sd_round(float v, uint zero) {
+    return as_type<float>(as_type<uint>(v) ^ zero);
+}
+
+kernel void sd_rms_mul_rope_d128(device const char* x [[buffer(0)]],
+                                 device const float4* weight [[buffer(1)]],
+                                 device const char* pe [[buffer(2)]],
+                                 device float4* dst [[buffer(3)]],
+                                 constant RmsRopeParams& p [[buffer(4)]],
+                                 ushort sgitg [[simdgroup_index_in_threadgroup]],
+                                 ushort tiisg [[thread_index_in_simdgroup]],
+                                 uint3 tgid [[threadgroup_position_in_grid]]) {
+    const uint row = tgid.x * 8 + sgitg;
+    if (row >= p.heads * p.tokens * p.batch)
+        return;
+    const uint token = row % p.tokens;
+    const uint head  = (row / p.tokens) % p.heads;
+    const uint batch = row / (p.tokens * p.heads);
+    device const float4* in = (device const float4*)(x + head * p.x_nb1 + token * p.x_nb2 + batch * p.x_nb3);
+
+    const float4 xv = in[tiisg];
+    float sumf      = 0.0f;
+    sumf += dot(xv, xv);
+    sumf = simd_sum(sumf);
+    // ggml: one SIMD group, the other 31 slots of its threadgroup sum are 0.
+    sumf              = simd_sum(tiisg == 0 ? sumf : 0.0f);
+    const float mean  = sumf / 128;
+    const float scale = 1.0f / sqrt(mean + p.eps);
+    float4 y          = (xv * scale) * weight[tiisg];
+    y                 = as_type<float4>(as_type<uint4>(y) ^ uint4(p.zero));
+
+    float4 out;
+    for (uint q = 0; q < 2; ++q) {
+        const uint t    = tiisg * 2 + q;  // pair index, all 64 pairs rotated
+        const float a   = y[2 * q];  // interleaved pairs only (the matcher checks)
+        const float b   = y[2 * q + 1];
+        device const char* m = pe + token * p.pe_nb3 + t * p.pe_nb2;
+        const float c     = *(device const float*)(m);
+        const float s     = *(device const float*)(m + p.pe_nb1);
+        const float neg_s = *(device const float*)(m + p.pe_nb0);
+        const float c1    = *(device const float*)(m + p.pe_nb0 + p.pe_nb1);
+        out[2 * q]        = sd_round(a * c, p.zero) + sd_round(b * neg_s, p.zero);
+        out[2 * q + 1]    = sd_round(a * s, p.zero) + sd_round(b * c1, p.zero);
+    }
+    dst[ulong(row) * 32 + tiisg] = out;
+}
