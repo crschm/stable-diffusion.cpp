@@ -166,3 +166,114 @@ kernel void sd_swiglu_quantize_h256(device const char* src [[buffer(0)]],
         }
     }
 }
+
+// NORM -> MUL(row) -> quantize_i8_convrot(256) for rows of 4096: the
+// modulated LayerNorm in front of an INT8 linear, rotated and quantized
+// without the F32 norm tensor. 1024 threads per row, one float4 each, so the
+// mean and variance reductions are ggml's kernel_norm_mul_f32_4 for
+// ne00 = 4096 (nth = 1024) step by step; rotation, row scale and rounding are
+// nnc's quantize_activation with hadamard256, the two 128-column halves of
+// a 256 group living in neighbouring SIMD groups. Default (fast) math.
+struct NormQuantParams {
+    ulong x_row;        // bytes between input rows
+    ulong f_row;        // bytes between rows of the multiplier (0: one row for all)
+    ulong scale_offset; // bytes from the packed base to the first row scale
+    uint rows;
+    float eps;
+    uint zero;          // always 0, see the rounding note below
+};
+
+kernel void sd_norm_mul_quantize_h256(device const char* src [[buffer(0)]],
+                                      device const char* mul [[buffer(1)]],
+                                      device char* dst [[buffer(2)]],
+                                      constant NormQuantParams& p [[buffer(3)]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      ushort sgitg [[simdgroup_index_in_threadgroup]],
+                                      ushort tiisg [[thread_index_in_simdgroup]],
+                                      uint3 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup float shmem_f32[32];
+    threadgroup float4 halves[1024];
+    const uint row = tgid.x;
+    if (row >= p.rows)
+        return;
+    device const float4* x  = (device const float4*)(src + ulong(row) * p.x_row);
+    device const float4* f0 = (device const float4*)(mul + ulong(row) * p.f_row);
+
+    float4 sumft = float4(0.0f);
+    sumft += x[tid];
+    float sumf = dot(sumft, float4(1.0f));
+    sumf       = simd_sum(sumf);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0)
+        shmem_f32[sgitg] = sumf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumf             = shmem_f32[tiisg];
+    sumf             = simd_sum(sumf);
+    const float mean = sumf / 4096;
+
+    float4 y = x[tid] - mean;
+    sumf     = 0.0f;
+    sumf += dot(y, y);
+    sumf = simd_sum(sumf);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0)
+        shmem_f32[sgitg] = sumf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumf                 = shmem_f32[tiisg];
+    sumf                 = simd_sum(sumf);
+    const float variance = sumf / 4096;
+    const float scale    = 1.0f / sqrt(variance + p.eps);
+    float4 v             = (y * scale) * f0[tid];
+    // ggml stores this product and nnc's quantizer loads it: keep it a rounded
+    // value here too, so no multiply-add is contracted across the two steps.
+    v = as_type<float4>(as_type<uint4>(v) ^ uint4(p.zero));
+
+    // nnc: group g = 256 columns, half j = 128 columns, lane = 4 columns.
+    v = (v.x + v.y + v.z + v.w) - 2.0f * v.wzyx;
+    for (ushort stride = 1; stride <= 4; stride *= 4) {
+        const float4 a = simd_shuffle_xor(v, stride);
+        const float4 b = simd_shuffle_xor(v, ushort(stride * 2));
+        const float4 c = simd_shuffle_xor(v, ushort(stride * 3));
+        v = ((v + a) + b) - c;
+    }
+    const uint j = sgitg % 2;
+    halves[tid]  = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint partner = j ? tid - 32 : tid + 32;  // the other half's thread, same lane
+    const float4 own   = v;
+    const float4 other = halves[partner];
+    const float4 own_x = simd_shuffle_xor(own, 16);
+    const float4 oth_x = halves[partner ^ 16];
+    float4 rotated;
+    if (j == 0) {
+        rotated = (((own + own_x) + other) - oth_x) * (1.0f / 16.0f);
+    } else {
+        rotated = (((own + own_x) + other) - oth_x) * (1.0f / 16.0f);
+    }
+    float4 m        = abs(rotated);
+    float local_max = max(max(m.x, m.y), max(m.z, m.w));
+    float value     = local_max;
+    value = max(value, simd_shuffle_xor(value, 16));
+    value = max(value, simd_shuffle_xor(value, 8));
+    value = max(value, simd_shuffle_xor(value, 4));
+    value = max(value, simd_shuffle_xor(value, 2));
+    value = max(value, simd_shuffle_xor(value, 1));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0)
+        shmem_f32[sgitg] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    value = shmem_f32[tiisg];
+    value = max(value, simd_shuffle_xor(value, 16));
+    value = max(value, simd_shuffle_xor(value, 8));
+    value = max(value, simd_shuffle_xor(value, 4));
+    value = max(value, simd_shuffle_xor(value, 2));
+    value = max(value, simd_shuffle_xor(value, 1));
+    const float max_abs   = value;
+    const float qscale    = max_abs > 0.0f ? max_abs / 127.0f : (1.0f / 127.0f);
+    const float inv_scale = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
+    if (tid == 0)
+        ((device float*)(dst + p.scale_offset))[row] = qscale;
+    device char4* dst4 = reinterpret_cast<device char4*>(dst + ulong(row) * 4096);
+    const int4 rounded = int4(rint(rotated * inv_scale));
+    dst4[tid]          = char4(clamp(rounded, int4(-127), int4(127)));
+}

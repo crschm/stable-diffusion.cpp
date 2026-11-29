@@ -10,7 +10,11 @@
 // residual of every DiT block in one pass, without the F32 product tensor.
 // sd.swiglu_quantize.metal.v1: SWIGLU -> quantize_i8_convrot(256), the MLP
 // activation rotated and quantized straight from the gate/up projection.
-// SD_METAL_FUSE=0 disables the registrations.
+// sd.norm_mul_quantize.metal.v1: NORM -> MUL(row) -> quantize_i8_convrot(256)
+// for 4096 columns, the modulated LayerNorm in front of the q/k/v and MLP
+// input projections, without the F32 norm tensor.
+// SD_METAL_FUSE=0 disables the registrations, SD_METAL_FUSE_OFF=<names>
+// single ones (comma list of concat, gated, swiglu, norm).
 #include "core/ggml_extensions.h"
 #include "ggml-ext-metal.h"
 #include "int8_source.h"
@@ -42,6 +46,7 @@ namespace sd_metal_fuse {
         id<MTLComputePipelineState> gated       = nil;
         id<MTLLibrary> fast                     = nil;  // default math, for the swiglu quantizer
         std::map<uint32_t, id<MTLComputePipelineState>> swiglu_quantize;
+        id<MTLComputePipelineState> norm_quantize = nil;
         std::mutex mutex;
         ggml_ext_metal_buffer_fn buffer         = nullptr;
         ggml_ext_metal_submit_fn submit         = nullptr;
@@ -51,6 +56,7 @@ namespace sd_metal_fuse {
             [gated release];
             for (auto& [k, pipeline] : swiglu_quantize)
                 [pipeline release];
+            [norm_quantize release];
             [fast release];
         }
     };
@@ -384,6 +390,92 @@ namespace sd_metal_fuse {
         return e.kernels->submit(context->backend, swiglu_quantize_encode, &e);
     }
 
+    // ---- NORM -> MUL(row) -> quantize_i8_convrot(256), 4096 columns ----
+
+    struct NormQuantParams {
+        uint64_t x_row, f_row, scale_offset;
+        uint32_t rows;
+        float eps;
+        uint32_t zero;
+    };
+
+    static int norm_quantize_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void* user_data) {
+        if (!static_cast<Kernels*>(user_data)->norm_quantize || first + 2 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)))
+            return 0;
+        const auto* norm  = node_at(graph, first);
+        const auto* mul   = node_at(graph, first + 1);
+        const auto* quant = node_at(graph, first + 2);
+        int group         = 0;
+        if (norm->op != GGML_OP_NORM || mul->op != GGML_OP_MUL || mul->src[0] != norm ||
+            !sd_ggml_convrot_describe(quant, &group) || group != 256 || quant->src[0] != mul)
+            return 0;
+        const auto* x = norm->src[0];
+        const auto* f = mul->src[1];
+        const int64_t rows = ggml_nrows(norm);
+        return x->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 && f->type == GGML_TYPE_F32 &&
+                       x->ne[0] == 4096 && x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0 && x->ne[2] * x->ne[3] == 1 &&
+                       ggml_is_contiguous(norm) && ggml_are_same_shape(norm, mul) && f->ne[0] == 4096 && f->nb[0] == sizeof(float) &&
+                       f->ne[2] * f->ne[3] == 1 && (f->ne[1] == 1 || (f->ne[1] == rows && f->nb[1] % 16 == 0)) && rows <= INT32_MAX
+                   ? 3
+                   : 0;
+    }
+
+    static ggml_status norm_quantize_encode(void* command_buffer, void* user_data) {
+        auto& e             = *static_cast<Execution*>(user_data);
+        const auto* norm    = e.nodes[0];
+        const auto* mul     = e.nodes[1];
+        const auto* quant   = e.nodes[2];
+        const auto* x       = norm->src[0];
+        const auto* f       = mul->src[1];
+        const uint64_t rows = uint64_t(ggml_nrows(norm)), padded = (rows + 3) / 4 * 4;
+        ggml_ext_metal_buffer bx, bf, bdst, target;
+        size_t x_bytes, f_bytes, dst_bytes;
+        if (!bind_tensor(e.kernels, x, bx, x_bytes) || !bind_tensor(e.kernels, f, bf, f_bytes) || !bind_tensor(e.kernels, quant, bdst, dst_bytes))
+            return GGML_STATUS_FAILED;
+        dst_bytes        = ggml_nbytes(quant);
+        const bool alias = overlaps(bdst, dst_bytes, bx, x_bytes) || overlaps(bdst, dst_bytes, bf, f_bytes);
+        target           = bdst;
+        if (alias && (!e.context->workspace || !e.kernels->buffer(e.context->workspace, 0, dst_bytes, &target)))
+            return GGML_STATUS_FAILED;
+        float eps;
+        std::memcpy(&eps, norm->op_params, sizeof(eps));
+        const NormQuantParams p = {uint64_t(x->nb[1]), f->ne[1] == 1 ? 0 : uint64_t(f->nb[1]), uint64_t(4096) * padded, uint32_t(rows), eps, 0};
+        id<MTLCommandBuffer> command = (id<MTLCommandBuffer>)command_buffer;
+        if (padded != rows) {
+            const size_t first = size_t(4096) * rows, scales = size_t(p.scale_offset) + size_t(rows) * sizeof(float);
+            id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
+            [clear fillBuffer:(id<MTLBuffer>)target.buffer range:NSMakeRange(target.offset + first, size_t(p.scale_offset) - first) value:0];
+            if (dst_bytes > scales)
+                [clear fillBuffer:(id<MTLBuffer>)target.buffer range:NSMakeRange(target.offset + scales, dst_bytes - scales) value:0];
+            [clear endEncoding];
+        }
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:e.kernels->norm_quantize];
+        [encoder setBuffer:(id<MTLBuffer>)bx.buffer offset:bx.offset atIndex:0];
+        [encoder setBuffer:(id<MTLBuffer>)bf.buffer offset:bf.offset atIndex:1];
+        [encoder setBuffer:(id<MTLBuffer>)target.buffer offset:target.offset atIndex:2];
+        [encoder setBytes:&p length:sizeof(p) atIndex:3];
+        [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        [encoder endEncoding];
+        if (alias) {
+            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+            [blit copyFromBuffer:(id<MTLBuffer>)target.buffer sourceOffset:target.offset
+                        toBuffer:(id<MTLBuffer>)bdst.buffer destinationOffset:bdst.offset size:dst_bytes];
+            [blit endEncoding];
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static ggml_status norm_quantize_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int n_nodes, void*, void* user_data) {
+        Execution e = {context, nodes, n_nodes, static_cast<Kernels*>(user_data)};
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            NSLog(@"sd.cpp Metal fuse: norm-mul-quantize fusion active");
+        }
+        return e.kernels->submit(context->backend, norm_quantize_encode, &e);
+    }
+
 }  // namespace sd_metal_fuse
 
 void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
@@ -391,6 +483,8 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
     const char* off = std::getenv("SD_METAL_FUSE");
     if (off && std::strcmp(off, "0") == 0)
         return;
+    const char* single = std::getenv("SD_METAL_FUSE_OFF");
+    auto enabled       = [&](const char* name) { return !single || !std::strstr(single, name); };
     auto reg        = ggml_backend_dev_backend_reg(device);
     auto get_device = reinterpret_cast<ggml_ext_metal_device_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_device_v1"));
     auto get_buffer = reinterpret_cast<ggml_ext_metal_buffer_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_buffer_v1"));
@@ -425,6 +519,16 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
         MTLCompileOptions* fast_options = [[MTLCompileOptions alloc] init];
         kernels->fast = [metal newLibraryWithSource:[NSString stringWithUTF8String:sd_metal_fuse_source] options:fast_options error:&error];
         [fast_options release];
+        if (kernels->fast) {
+            id<MTLFunction> function = [kernels->fast newFunctionWithName:@"sd_norm_mul_quantize_h256"];
+            kernels->norm_quantize   = function ? [metal newComputePipelineStateWithFunction:function error:&error] : nil;
+            [function release];
+            if (kernels->norm_quantize && kernels->norm_quantize.maxTotalThreadsPerThreadgroup < 1024) {
+                NSLog(@"sd.cpp Metal fuse: norm-mul-quantize needs 1024 threads per threadgroup, has %lu", (unsigned long)kernels->norm_quantize.maxTotalThreadsPerThreadgroup);
+                [kernels->norm_quantize release];
+                kernels->norm_quantize = nil;
+            }
+        }
         if (!kernels->concat_cast || kernels->concat_cast.maxTotalThreadsPerThreadgroup < 256 || !kernels->gated ||
             kernels->gated.maxTotalThreadsPerThreadgroup < 256 || !kernels->fast) {
             NSLog(@"sd.cpp Metal fuse: pipeline unavailable: %@", error);
@@ -441,17 +545,26 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
         desc.destroy              = [](void*, void*) {};
         desc.execute              = execute;
         desc.user_data            = kernels.get();
-        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        if (enabled("concat"))
+            GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         desc.name    = "sd.gated_residual.metal.v1";
         desc.op      = GGML_OP_MUL;
         desc.match   = gated_match;
         desc.execute = gated_execute;
-        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        if (enabled("gated"))
+            GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         desc.name    = "sd.swiglu_quantize.metal.v1";
         desc.op      = GGML_OP_GLU;
         desc.match   = swiglu_quantize_match;
         desc.execute = swiglu_quantize_execute;
-        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        if (enabled("swiglu"))
+            GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        desc.name    = "sd.norm_mul_quantize.metal.v1";
+        desc.op      = GGML_OP_NORM;
+        desc.match   = norm_quantize_match;
+        desc.execute = norm_quantize_execute;
+        if (enabled("norm"))
+            GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         static std::vector<std::unique_ptr<Kernels>> registrations;
         registrations.push_back(std::move(kernels));
     }
