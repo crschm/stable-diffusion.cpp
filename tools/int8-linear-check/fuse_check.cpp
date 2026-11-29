@@ -146,7 +146,8 @@ namespace {
                     times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                 }
                 std::sort(times.begin(), times.end());
-                printf("TIME %-22s median %.3f ms over %d reps\n", c.name, times.empty() ? 0.0 : times[times.size() / 2], reps);
+                printf("TIME %-22s median %.3f ms min %.3f ms over %d reps\n", c.name, times.empty() ? 0.0 : times[times.size() / 2],
+                       times.empty() ? 0.0 : times.front(), reps);
                 ggml_backend_sched_free(sched);
                 ggml_backend_buffer_free(data);
                 ggml_free(ctx);
