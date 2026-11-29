@@ -1,6 +1,9 @@
 #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
 
+#include <cstdlib>
+#include <cstring>
+
 #include "core/pe_cache.h"
 #include "model/diffusion/qwen_image.hpp"
 
@@ -129,7 +132,11 @@ namespace Qwen {
         enum class Mode {
             NONE,
             STORE,
-            REUSE
+            REUSE,
+            // Only the prefix tokens (text and reference images): computes and stores their
+            // K/V for every layer, like Draw Things' KV-only prefix pass, so even the first
+            // sampling step runs the target tokens through the REUSE graph.
+            PREFIX
         };
         Mode mode = Mode::NONE;
         std::string name;
@@ -196,7 +203,7 @@ namespace Qwen {
             k      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"])->forward(ctx, k);
             q      = Rope::apply_rope(ctx, q, pe);
             k      = Rope::apply_rope(ctx, k, pe);
-            if (cache.mode == QwenImage21PrefixCache::Mode::STORE) {
+            if (cache.mode == QwenImage21PrefixCache::Mode::STORE || cache.mode == QwenImage21PrefixCache::Mode::PREFIX) {
                 // Preserve query-first attention evaluation while writing each layer's
                 // prefix before its full-sequence K/V can accumulate across layers.
                 ctx->expand_graph(q);
@@ -241,6 +248,9 @@ namespace Qwen {
             } else {
                 for (size_t i = 0; i < segments.size(); ++i) {
                     const auto& segment = segments[i];
+                    if (cache.mode == QwenImage21PrefixCache::Mode::PREFIX && segment.end > cache.prefix_length) {
+                        continue;
+                    }
                     auto sq             = ggml_ext_slice(ctx, q, 1, segment.start, segment.end);
                     auto sk             = ggml_ext_slice(ctx, k, 1, 0, segment.end);
                     auto sv             = ggml_ext_slice(ctx, v, 2, 0, segment.end);
@@ -280,6 +290,9 @@ namespace Qwen {
             if (prefix_length == 0) {
                 return apply(x, rows[0]);
             }
+            if (prefix_length >= x->ne[1]) {
+                return apply(x, rows[1]);
+            }
             auto target = apply(ggml_ext_slice(runner_ctx, x, 1, prefix_length, x->ne[1]), rows[0]);
             auto prefix = apply(ggml_ext_slice(runner_ctx, x, 1, 0, prefix_length), rows[1]);
             return ggml_concat(ctx, prefix, target, 1);
@@ -287,6 +300,7 @@ namespace Qwen {
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, const std::vector<ggml_tensor*>& modulation, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
             const int64_t prefix_length = cache.mode == QwenImage21PrefixCache::Mode::REUSE ? 0 : layout.prefix_length;
+            // In PREFIX mode x holds only the prefix tokens: modulate() then applies the prefix row to all of them.
             auto h                      = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm1"])->forward(ctx, x);
             h                           = modulate(ctx, h, modulation[0], prefix_length);
             h                           = std::dynamic_pointer_cast<QwenImage21Attention>(blocks["attn"])->forward(ctx, h, pe, layout.segments, masks, cache);
@@ -346,6 +360,9 @@ namespace Qwen {
             } else {
                 auto text = std::dynamic_pointer_cast<QwenImage21TextProjection>(blocks["txt_in"])->forward(ctx, context);
                 for (const auto& segment : layout.segments) {
+                    if (cache.mode == QwenImage21PrefixCache::Mode::PREFIX && segment.end > layout.prefix_length) {
+                        continue;
+                    }
                     ggml_tensor* h;
                     if (segment.image_index < 0) {
                         h = ggml_ext_slice(ctx, text, 1, segment.context_start,
@@ -367,6 +384,9 @@ namespace Qwen {
                 joint                   = block->forward(ctx, joint, mod, pe, layout, masks, layer_cache);
                 sd::ggml_graph_cut::mark_graph_cut(joint, layer_cache.cut_group, "joint");
             }
+            if (cache.mode == QwenImage21PrefixCache::Mode::PREFIX) {
+                return joint;
+            }
             if (cache.mode != QwenImage21PrefixCache::Mode::REUSE) {
                 joint = ggml_ext_slice(ctx, joint, 1, layout.prefix_length, joint->ne[1]);
             }
@@ -387,6 +407,7 @@ namespace Qwen {
         bool prefix_cache_enabled   = true;
         bool prefix_cache_disabled  = false;
         bool prefix_cache_auto_f32  = false;
+        bool prefix_pass_enabled    = true;  // SD_QWEN21_PREFIX_PASS=0 keeps the joint STORE graph in the first step
 
         static bool supports_prefix_cache_type(ggml_type type) {
             if (type == GGML_TYPE_F32) {
@@ -490,6 +511,8 @@ namespace Qwen {
                 return {};
             }
             if (!runner_started()) {
+                const char* pass      = std::getenv("SD_QWEN21_PREFIX_PASS");
+                prefix_pass_enabled   = !(pass && std::strcmp(pass, "0") == 0);
                 prefix_cache_disabled = false;
                 prefix_cache_auto_f32 = false;
             }
@@ -513,7 +536,8 @@ namespace Qwen {
                 if (prefix_cache_type == GGML_TYPE_COUNT && active_cache.type == GGML_TYPE_F16) {
                     checked_cache.flash_attn_used = &flash_attn_used;
                 }
-                const bool cached = active_cache.mode == QwenImage21PrefixCache::Mode::REUSE;
+                const bool cached      = active_cache.mode == QwenImage21PrefixCache::Mode::REUSE;
+                const bool prefix_only = active_cache.mode == QwenImage21PrefixCache::Mode::PREFIX;
                 mask_data.clear();
                 if (!cached) {
                     for (const auto& segment : layout.segments) {
@@ -532,7 +556,7 @@ namespace Qwen {
                 auto build = [&]() {
                     auto graph = new_graph_custom(QWEN_IMAGE_GRAPH_SIZE * 2);
                     sd::PECacheKey pe_key("qwen_image_2_1.pe");
-                    pe_key.add(layout.positions).add(cached).add(layout.prefix_length).add(config.axes_dim).add(config.head_dim);
+                    pe_key.add(layout.positions).add(cached).add(prefix_only).add(layout.prefix_length).add(config.axes_dim).add(config.head_dim);
                     pe_key.add(circular_x_enabled).add(circular_y_enabled);
                     for (const auto& region : layout.rope_layout.images) {
                         pe_key.add(region.begin).add(region.count).add(region.height_period).add(region.width_period);
@@ -540,19 +564,20 @@ namespace Qwen {
                     }
                     auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
                         const auto first_position = layout.positions.begin() + (cached ? layout.prefix_length : 0);
+                        const auto end_position   = prefix_only ? layout.positions.begin() + layout.prefix_length : layout.positions.end();
                         Rope::Embedding embedding;
-                        embedding.ids.assign(first_position, layout.positions.end());
+                        embedding.ids.assign(first_position, end_position);
                         const size_t offset             = cached ? static_cast<size_t>(layout.prefix_length) : 0;
                         embedding.positions.token_count = embedding.ids.size();
                         for (auto region : layout.rope_layout.images) {
-                            if (region.begin >= offset) {
+                            if (region.begin >= offset && (!prefix_only || region.begin + region.count <= layout.prefix_length)) {
                                 region.begin -= offset;
                                 embedding.positions.images.push_back(region);
                             }
                         }
                         embedding.values     = Rope::embed_nd(embedding.ids, 1, 10000.f, config.axes_dim, embedding.layout, &embedding.frequencies);
+                        const int64_t tokens = static_cast<int64_t>(embedding.ids.size());
                         auto values          = finish_rope_pe(std::move(embedding));
-                        const int64_t tokens = static_cast<int64_t>(layout.positions.size()) - (cached ? layout.prefix_length : 0);
                         return sd::Tensor<float>({2, 2, config.head_dim / 2, tokens}, std::move(values));
                     }));
                     std::vector<ggml_tensor*> masks, ref_inputs;
@@ -565,7 +590,7 @@ namespace Qwen {
                         }
                     }
                     auto ctx = get_context(graph);
-                    auto out = model.forward(&ctx, make_input(x), make_input(*inputs.timesteps), cached ? nullptr : make_input(context),
+                    auto out = model.forward(&ctx, prefix_only ? nullptr : make_input(x), make_input(*inputs.timesteps), cached ? nullptr : make_input(context),
                                              ref_inputs, pe, layout, masks, checked_cache);
                     if (!flash_attn_used) {
                         return static_cast<ggml_cgraph*>(nullptr);
@@ -573,8 +598,24 @@ namespace Qwen {
                     ggml_build_forward_expand(graph, out);
                     return graph;
                 };
+                if (prefix_only) {
+                    return take_or_empty(GGMLRunner::compute(build, n_threads, false));
+                }
                 return restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, false), x.dim());
             };
+            if (cache.mode == QwenImage21PrefixCache::Mode::STORE && prefix_pass_enabled) {
+                // Prefix K/V from a pass over the prefix tokens only, then the step itself through
+                // the REUSE graph that every later step runs too. On any failure the joint STORE
+                // graph below runs as before.
+                auto prefix_cache = cache;
+                prefix_cache.mode = QwenImage21PrefixCache::Mode::PREFIX;
+                if (!run(prefix_cache).empty() && flash_attn_used && has_prefix_cache(cache)) {
+                    cache.mode = QwenImage21PrefixCache::Mode::REUSE;
+                    LOG_DEBUG("Qwen Image 2.1: prefix pass stored %" PRId64 " tokens", layout.prefix_length);
+                } else {
+                    free_cache_ctx_and_buffer();
+                }
+            }
             auto result = run(cache);
             if (result.empty() && !flash_attn_used) {
                 // Casting an F16 cache back to F32 cannot recover its original values.
