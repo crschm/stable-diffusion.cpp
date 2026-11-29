@@ -22,6 +22,7 @@ struct NAInt8MatMulKernelDescriptor {
   uint16_t activationQuantizeThreads;
   bool activationHadamard256;
   bool outputFP16 = false;  // sd.cpp fork addition, see NAInt8MatMulDescriptor
+  bool sourceFP16 = false;  // sd.cpp fork addition, see NAInt8MatMulDescriptor
   uint32_t groupM;
   uint32_t groupN;
 

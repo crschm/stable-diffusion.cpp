@@ -22,6 +22,7 @@ struct NAInt8MatMulKernel {
   uint16_t activationQuantizeThreads;
   bool activationHadamard256;
   bool outputFP16;
+  bool sourceFP16;
   uint32_t groupM;
   uint32_t groupN;
 

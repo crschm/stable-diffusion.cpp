@@ -165,6 +165,9 @@ namespace sd_metal_attention {
         const ggml_ext_execution_context* context;
         ggml_tensor* node;
         Kernels* kernels;
+        // sd.nnc_attention_quantize: the ConvRot(256) node the FP16 output is
+        // quantized into (instead of the F32 widening into node).
+        const ggml_tensor* quant = nullptr;
     };
 
     static void gather(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> pipeline, const ggml_ext_metal_buffer& src,
@@ -191,7 +194,7 @@ namespace sd_metal_attention {
             return GGML_STATUS_FAILED;
         ggml_ext_metal_buffer q, k, v, mask, dst, workspace;
         if (!bind_tensor(kernels, s.q, q) || !bind_tensor(kernels, s.k, k) || !bind_tensor(kernels, s.v, v) ||
-            !bind_tensor(kernels, e.node, dst) || (s.mask && !bind_tensor(kernels, s.mask, mask)) ||
+            (!e.quant && !bind_tensor(kernels, e.node, dst)) || (s.mask && !bind_tensor(kernels, s.mask, mask)) ||
             !e.context->workspace || !kernels->buffer(e.context->workspace, 0, s.total, &workspace))
             return GGML_STATUS_FAILED;
         auto at = [&](size_t offset) {
@@ -223,6 +226,38 @@ namespace sd_metal_attention {
             return GGML_STATUS_FAILED;
         }
 
+        if (e.quant) {
+            // O: [batch][R][Hq][D] in FP16 is row-major [rows][Hq * D], the input
+            // rows of the next INT8 linear: rotated and quantized straight from FP16
+            // into the packed ConvRot tensor (codes, then one F32 scale per row).
+            const uint32_t k = uint32_t(p.Hq) * p.D, rows = uint32_t(p.batch) * p.R;
+            const uint64_t padded = (uint64_t(rows) + 3) / 4 * 4, scale_offset = uint64_t(k) * padded;
+            ggml_ext_metal_buffer packed;
+            nnck_dispatch quantize;
+            if (!bind_tensor(kernels, e.quant, packed) ||
+                !nnck_int8_quantize_f16_source_get(kernels->nnc, rows, k, NNCK_IO_FP32, 1, &quantize))
+                return GGML_STATUS_FAILED;
+            if (padded != rows) {
+                const size_t extent = ggml_nbytes(e.quant), first = size_t(k) * rows;
+                const size_t scales = size_t(scale_offset) + size_t(rows) * sizeof(float);
+                id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
+                [clear fillBuffer:(id<MTLBuffer>)packed.buffer range:NSMakeRange(packed.offset + first, size_t(scale_offset) - first) value:0];
+                if (extent > scales)
+                    [clear fillBuffer:(id<MTLBuffer>)packed.buffer range:NSMakeRange(packed.offset + scales, extent - scales) value:0];
+                [clear endEncoding];
+            }
+            ggml_ext_metal_buffer o = at(s.o16), xs = packed;
+            xs.offset += scale_offset;
+            encoder = [command computeCommandEncoder];
+            [encoder setComputePipelineState:(id<MTLComputePipelineState>)quantize.pipeline];
+            [encoder setBuffer:(id<MTLBuffer>)o.buffer offset:o.offset atIndex:0];
+            [encoder setBuffer:(id<MTLBuffer>)packed.buffer offset:packed.offset atIndex:1];
+            [encoder setBuffer:(id<MTLBuffer>)xs.buffer offset:xs.offset atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake(quantize.threadgroups[0], quantize.threadgroups[1], quantize.threadgroups[2])
+                    threadsPerThreadgroup:MTLSizeMake(quantize.threads[0], quantize.threads[1], quantize.threads[2])];
+            [encoder endEncoding];
+            return GGML_STATUS_SUCCESS;
+        }
         // O: [batch][R][Hq][D] in FP16 -> dst F32, same element order.
         encoder                  = [command computeCommandEncoder];
         const GatherParams flat  = {uint32_t(ggml_nelements(e.node)), 1, 1, 1, 2, 0, 0, 0};
@@ -233,6 +268,52 @@ namespace sd_metal_attention {
 
     static ggml_status execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int, void*, void* user_data) {
         Execution e = {context, nodes[0], static_cast<Kernels*>(user_data)};
+        return e.kernels->submit(context->backend, encode, &e);
+    }
+
+    // ---- FLASH_ATTN_EXT -> VIEW/RESHAPE -> quantize_i8_convrot(256) ----
+    // The attention output feeds only the ConvRot quantizer of the next INT8
+    // linear (Qwen Image's to_out): the FP16 O is quantized directly, without
+    // the F32 widening pass and the quantizer's F32 read (SD_METAL_NNC_ATTN_QUANT=0
+    // keeps the separate steps).
+    static int quantize_match(ggml_backend_dev_t dev, const ggml_cgraph* graph, int first, void* user_data) {
+        auto* g       = const_cast<ggml_cgraph*>(graph);
+        const int n   = ggml_graph_n_nodes(g);
+        const auto* a = ggml_graph_node(g, first);
+        Shape s;
+        if (!describe(static_cast<Kernels*>(user_data), a, &s) || !preferred(dev, a, user_data) || s.params.D % 4)
+            return 0;
+        int i = first + 1;
+        const ggml_tensor* last = a;
+        while (i < n && i - first <= 4) {
+            const auto* v = ggml_graph_node(g, i);
+            if ((v->op != GGML_OP_VIEW && v->op != GGML_OP_RESHAPE) || v->src[0] != last || v->view_offs != 0 || !ggml_is_contiguous(v))
+                break;
+            last = v;
+            ++i;
+        }
+        if (i >= n || last == a)
+            return 0;
+        const auto* quant = ggml_graph_node(g, i);
+        int group         = 0;
+        const int64_t k = int64_t(s.params.Hq) * s.params.D, rows = int64_t(s.params.batch) * s.params.R;
+        if (!sd_ggml_convrot_describe(quant, &group) || group != 256 || quant->src[0] != last || last->ne[0] != k ||
+            ggml_nrows(last) != rows || k % 256 || k > 65536)
+            return 0;
+        return i - first + 1;
+    }
+
+    static ggml_status quantize_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int n_nodes, void** state, size_t* bytes, void* user_data) {
+        return prepare(backend, nodes, n_nodes, state, bytes, user_data);
+    }
+
+    static ggml_status quantize_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int n_nodes, void*, void* user_data) {
+        Execution e = {context, nodes[0], static_cast<Kernels*>(user_data), nodes[n_nodes - 1]};
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            NSLog(@"sd.cpp Metal attention: attention-quantize fusion active (%d nodes)", n_nodes);
+        }
         return e.kernels->submit(context->backend, encode, &e);
     }
 
@@ -297,6 +378,18 @@ void sd_ggml_register_metal_attention(ggml_backend_dev_t device) {
         desc.execute              = execute;
         desc.user_data            = kernels.get();
         GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        const char* fuse_off = std::getenv("SD_METAL_NNC_ATTN_QUANT");
+        if (!fuse_off || std::strcmp(fuse_off, "0") != 0) {
+            ggml_ext_kernel_desc fused = desc;
+            fused.name      = "sd.nnc_attention_quantize.metal.v1";
+            fused.priority  = 300;
+            fused.supports  = nullptr;
+            fused.preferred = nullptr;
+            fused.match     = quantize_match;
+            fused.prepare   = quantize_prepare;
+            fused.execute   = quantize_execute;
+            GGML_ASSERT(ggml_ext_register_kernel(device, &fused));
+        }
         static std::vector<std::unique_ptr<Kernels>> registrations;
         registrations.push_back(std::move(kernels));
     }

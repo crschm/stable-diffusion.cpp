@@ -55,6 +55,8 @@ typedef struct {
     // stay in io). Native path only: a shape that takes the small-M path is
     // refused. Addition of this fork, not in ccv.
     uint8_t out_fp16;
+    // The quantizer reads FP16 activations; its row scales stay in io. Fork addition.
+    uint8_t src_fp16;
 } nnck_int8_matmul_params;
 
 typedef struct {
@@ -89,6 +91,10 @@ size_t nnck_int8_matmul_scratch_bytes(const nnck_int8_matmul_params* params);
 // Only the activation quantizer of NAInt8MatMul (same buffers as
 // nnck_int8_matmul_plan.quantize), for activations shared by several matmuls.
 int nnck_int8_quantize_get(nnck_context* context, uint32_t M, uint32_t K, uint32_t io, uint8_t hadamard256, nnck_dispatch* dispatch);
+
+// As nnck_int8_quantize_get with FP16 source activations and row scales in io
+// (fork addition).
+int nnck_int8_quantize_f16_source_get(nnck_context* context, uint32_t M, uint32_t K, uint32_t io, uint8_t hadamard256, nnck_dispatch* dispatch);
 
 // Message of the last refusal or pipeline failure of the context (empty if
 // none). Generator preconditions and Metal compile errors never abort the

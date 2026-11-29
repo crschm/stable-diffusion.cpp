@@ -16,6 +16,7 @@ bool NAInt8MatMulKernelDescriptor::operator==(const NAInt8MatMulKernelDescriptor
       activationQuantizeThreads == rhs.activationQuantizeThreads &&
       activationHadamard256 == rhs.activationHadamard256 &&
       outputFP16 == rhs.outputFP16 &&
+      sourceFP16 == rhs.sourceFP16 &&
       groupM == rhs.groupM &&
       groupN == rhs.groupN;
 }
@@ -32,6 +33,7 @@ std::size_t std::hash<NAInt8MatMulKernelDescriptor>::operator()(const NAInt8MatM
   seed = combine_32(seed, hash.activationHadamard256 ? 1 : 0);
   seed = combine_32(seed, hash.useRegisterOperands);
   seed = combine_32(seed, hash.outputFP16 ? 1 : 0);
+  seed = combine_32(seed, hash.sourceFP16 ? 1 : 0);
   return seed;
 }
 
@@ -117,6 +119,7 @@ NAInt8MatMulKernelDescriptor::NAInt8MatMulKernelDescriptor(
   activationQuantizeThreads = 256;
   activationHadamard256 = descriptor.activationHadamard256;
   outputFP16 = descriptor.outputFP16;
+  sourceFP16 = descriptor.sourceFP16;
   groupM = !useRegisterOperands && descriptor.matrixDimensions[0] >= 4096 ? 4096 : 0;
   groupN = !useRegisterOperands && descriptor.matrixDimensions[1] >= 4096 ? 4096 : 0;
 }

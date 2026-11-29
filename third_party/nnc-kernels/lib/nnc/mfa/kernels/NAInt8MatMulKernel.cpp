@@ -34,6 +34,7 @@ NAInt8MatMulKernel::NAInt8MatMulKernel(
   activationQuantizeThreads = descriptor.activationQuantizeThreads;
   activationHadamard256 = descriptor.activationHadamard256;
   outputFP16 = descriptor.outputFP16;
+  sourceFP16 = descriptor.sourceFP16;
   CCV_NNC_MFA_PRECONDITION(activationQuantizeThreads > 0 && activationQuantizeThreads % 32 == 0 && activationQuantizeThreads <= 1024);
   groupM = descriptor.groupM;
   groupN = descriptor.groupN;
@@ -94,6 +95,7 @@ std::string NAInt8MatMulKernel::createSource() const noexcept {
   source.SetValue("N_GROUP_START", groupN > 0 ? "(N_block_start / " + std::to_string(groupN) + ") * " + std::to_string(groupN) : "N_block_start");
   source.SetValue("IO_TYPE", ioPrecision.name());
   source.SetValue("OUT_TYPE", outputFP16 ? std::string("half") : std::string(ioPrecision.name()));
+  source.SetValue("SRC_TYPE", sourceFP16 ? std::string("half") : std::string(ioPrecision.name()));
   source.SetValue("LEADING_DIMENSION_CONSTANTS", useLeadingDimensions ? "constant uint A_leading_dimension [[function_constant(22)]];\nconstant uint C_leading_dimension [[function_constant(23)]];\n" : "");
   source.SetValue("QUANTIZATION_BASES", useLeadingDimensions ? "  const uint src_base = row * A_leading_dimension;\n  const uint dst_base = row * K;\n" : "  const uint base = row * K;\n");
   source.SetValue("QUANTIZATION_VECTOR_BASES", useLeadingDimensions ? "    const uint src_vector_base = src_base / 4;\n    const uint dst_vector_base = dst_base / 4;\n" : "    const uint vector_base = row * vectors_per_row;\n");
@@ -194,7 +196,7 @@ constant uint A_packed_batch_stride [[function_constant(21)]];
   }
   source += R"(
 kernel void quantize_activation(
-    device const {{IO_TYPE}}* src [[buffer(0)]],
+    device const {{SRC_TYPE}}* src [[buffer(0)]],
     device int8_t* dst [[buffer(1)]],
     device {{IO_TYPE}}* scales [[buffer(2)]],
 )";
@@ -295,7 +297,7 @@ kernel void quantize_activation(
     source += R"(
   if ((K % 4) == 0) {
     const uint vectors_per_row = K / 4;
-    device const {{IO_TYPE}}4* src4 = reinterpret_cast<device const {{IO_TYPE}}4*>(src);
+    device const {{SRC_TYPE}}4* src4 = reinterpret_cast<device const {{SRC_TYPE}}4*>(src);
     device char4* dst4 = reinterpret_cast<device char4*>(dst);
 {{QUANTIZATION_VECTOR_BASES}}    for (uint i = tid; i < vectors_per_row; i += {{QUANT_THREADS}}) {
       const float4 value = float4(src4[{{QUANTIZATION_SOURCE_VECTOR_BASE}} + i]);

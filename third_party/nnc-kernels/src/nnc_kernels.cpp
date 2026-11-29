@@ -109,7 +109,8 @@ namespace {
         dispatch->threads[2]      = threads.depth;
     }
 
-    bool describe(uint32_t M, uint32_t N, uint32_t K, uint32_t io, bool bias, bool hadamard, NAInt8MatMulDescriptor* desc, bool out_fp16 = false) {
+    bool describe(uint32_t M, uint32_t N, uint32_t K, uint32_t io, bool bias, bool hadamard, NAInt8MatMulDescriptor* desc, bool out_fp16 = false,
+                  bool src_fp16 = false) {
         GEMMOperandPrecision p;
         if (!M || !N || !K || !precision(io, &p))
             return false;
@@ -127,6 +128,7 @@ namespace {
         desc->useBias               = bias;
         desc->activationHadamard256 = hadamard;
         desc->outputFP16            = out_fp16;
+        desc->sourceFP16            = src_fp16;
         desc->loadM                 = false;
         return true;
     }
@@ -187,7 +189,7 @@ extern "C" int nnck_int8_matmul_plan_get(nnck_context* context, const nnck_int8_
     if (!context || !params || !plan)
         return 0;
     std::lock_guard<std::mutex> lock(context->mutex);
-    if (!describe(params->M, params->N, params->K, params->io, params->bias != 0, params->hadamard256 != 0, &desc, params->out_fp16 != 0)) {
+    if (!describe(params->M, params->N, params->K, params->io, params->bias != 0, params->hadamard256 != 0, &desc, params->out_fp16 != 0, params->src_fp16 != 0)) {
         context->last_error = "int8 matmul: shape not supported";
         return 0;
     }
@@ -245,6 +247,15 @@ extern "C" int nnck_int8_quantize_get(nnck_context* context, uint32_t M, uint32_
     // The quantizer reads only M and K. N = K picks the library of a square
     // matmul; its matmul pipeline is compiled alongside and stays unused.
     nnck_int8_matmul_params params = {M, K, K, io, 0, hadamard256};
+    nnck_int8_matmul_plan plan;
+    if (!dispatch || !nnck_int8_matmul_plan_get(context, &params, &plan))
+        return 0;
+    *dispatch = plan.quantize;
+    return 1;
+}
+
+extern "C" int nnck_int8_quantize_f16_source_get(nnck_context* context, uint32_t M, uint32_t K, uint32_t io, uint8_t hadamard256, nnck_dispatch* dispatch) {
+    nnck_int8_matmul_params params = {M, K, K, io, 0, hadamard256, 0, 1};
     nnck_int8_matmul_plan plan;
     if (!dispatch || !nnck_int8_matmul_plan_get(context, &params, &plan))
         return 0;

@@ -27,6 +27,9 @@ struct NAInt8MatMulDescriptor {
   // sd.cpp fork addition: write C in FP16 while activations, scales and bias
   // keep ioPrecision (FP32 graphs whose consumer reads FP16).
   bool outputFP16 = false;
+  // sd.cpp fork addition: the quantizer reads FP16 activations while its row
+  // scales (and the matmul's io) keep ioPrecision.
+  bool sourceFP16 = false;
   bool loadM = false;
   bool supportIndirectCommandBuffers = false;
 
