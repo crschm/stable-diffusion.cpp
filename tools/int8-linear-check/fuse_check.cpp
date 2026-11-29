@@ -7,7 +7,10 @@
 // absolute difference (F32 cases) or the differing INT8 values and the largest
 // row-scale difference (quantized cases).
 //
-// fuse-check run <prefix> | compare <a-prefix> <b-prefix>
+// `fuse-check time <reps>` prints the median wall time of each case's graph
+// (inputs resident, after one warm-up), to run with and without the fusions.
+//
+// fuse-check run <prefix> | compare <a-prefix> <b-prefix> | time <reps>
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -15,9 +18,12 @@
 #include "core/ggml_extend.h"
 #include "core/ggml_extensions.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <random>
@@ -101,7 +107,7 @@ namespace {
          }},
     };
 
-    int run(const std::string& prefix) {
+    int run(const std::string& prefix, int reps = 0) {
         ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
         if (!dev) {
             fprintf(stderr, "no GPU device\n");
@@ -123,8 +129,23 @@ namespace {
             ggml_build_forward_expand(graph, out);
             ggml_backend_t backends[] = {gpu, cpu};
             ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
-            const bool ok              = ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS;
+            bool ok                    = ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS;
             ggml_backend_sched_synchronize(sched);
+            if (reps > 0) {
+                std::vector<double> times;
+                for (int r = 0; r < reps && ok; ++r) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    ok            = ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS;
+                    ggml_backend_sched_synchronize(sched);
+                    times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                }
+                std::sort(times.begin(), times.end());
+                printf("TIME %-22s median %.3f ms over %d reps\n", c.name, times.empty() ? 0.0 : times[times.size() / 2], reps);
+                ggml_backend_sched_free(sched);
+                ggml_backend_buffer_free(data);
+                ggml_free(ctx);
+                continue;
+            }
             std::vector<uint8_t> bytes(ggml_nbytes(out));
             if (ok)
                 ggml_backend_tensor_get(out, bytes.data(), 0, bytes.size());
@@ -212,6 +233,8 @@ namespace {
 int main(int argc, char** argv) {
     if (argc >= 3 && std::strcmp(argv[1], "run") == 0)
         return run(argv[2]);
+    if (argc >= 3 && std::strcmp(argv[1], "time") == 0)
+        return run("", std::atoi(argv[2]));
     if (argc >= 4 && std::strcmp(argv[1], "compare") == 0)
         return compare(argv[2], argv[3]);
     fprintf(stderr, "usage: fuse-check run <prefix> | compare <a-prefix> <b-prefix>\n");
