@@ -890,7 +890,8 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         if (row_major_kv) {
             auto k_f32 = k_in, v_f32 = v_in;
             k_in       = ggml_permute(ctx, ggml_cast(ctx, ggml_permute(ctx, k_f32, 0, 2, 1, 3), GGML_TYPE_F16), 0, 2, 1, 3);
-            v_in       = ggml_permute(ctx, ggml_cast(ctx, v_f32, GGML_TYPE_F16), 0, 2, 1, 3);
+            // V may come in FP16 already (an nnc linear's F16 output): no copy then.
+            v_in       = ggml_permute(ctx, v_f32->type == GGML_TYPE_F16 ? v_f32 : ggml_cast(ctx, v_f32, GGML_TYPE_F16), 0, 2, 1, 3);
             auto out   = ggml_flash_attn_ext(ctx, q_in, k_in, v_in, nullptr, scale, 0, 0);
             if (ggml_backend_supports_op(backend, out)) {
                 ggml_prec_set_acc(out, GGML_PREC_F32);

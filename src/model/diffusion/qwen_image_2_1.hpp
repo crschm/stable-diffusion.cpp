@@ -186,7 +186,12 @@ namespace Qwen {
             };
             auto q = project("to_q");
             auto k = project("to_k");
-            auto v = project("to_v");
+            // V goes to the attention in FP16 anyway: F16 straight from Metal's nnc
+            // linear, without the F32 tensor and its cast (Q and K pass the F32
+            // RMS norm and RoPE first).
+            ctx->i8_output_f16 = true;
+            auto v             = project("to_v");
+            ctx->i8_output_f16 = false;
             q      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"])->forward(ctx, q);
             k      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"])->forward(ctx, k);
             q      = Rope::apply_rope(ctx, q, pe);
