@@ -1,5 +1,8 @@
 #include "log.h"
 
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 sd_log_level_t log_level = SD_LOG_INFO;
@@ -116,6 +119,16 @@ void log_print(enum sd_log_level_t level, const char* log, sd_log_level_t min_le
             break;
     }
 
+    // SD_LOG_TIME=1 prefixes every line with the wall clock (epoch seconds, ms), so the time of each step
+    // before sampling (loading, mapping, encoding, pipeline builds) can be read from the log.
+    static const bool with_time = [] {
+        const char* flag = std::getenv("SD_LOG_TIME");
+        return flag && std::strcmp(flag, "0") != 0;
+    }();
+    if (with_time) {
+        const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        fprintf(out_stream, "[%.3f] ", now);
+    }
     char prefix[32];
     if (color) {
         snprintf(prefix, sizeof(prefix), "\033[%d;1m[%s]\033[0m ", tag_color, level_str);

@@ -98,6 +98,7 @@ namespace sd_metal_conv2d {
         if (hit)
             return static_cast<Entry*>(hit.pointerValue);
 
+        const double t_build = sd_metal_timing::epoch_seconds();
         auto e     = std::make_unique<Entry>();
         e->x_shape = [nchw(x->ne) retain];
         e->w_shape = [@[@(w->ne[3]), @(w->ne[2]), @(w->ne[1]), @(w->ne[0])] retain];
@@ -158,6 +159,18 @@ namespace sd_metal_conv2d {
         Entry* raw = e.get();
         k->cache[skey] = [NSValue valueWithPointer:raw];
         k->entries.push_back(std::move(e));
+        // SD_METAL_PIPELINE_TIMING=1: time of every graph build (one per convolution shape), with the running total.
+        static const bool timing = [] {
+            const char* flag = std::getenv("SD_METAL_PIPELINE_TIMING");
+            return flag && std::strcmp(flag, "0") != 0;
+        }();
+        if (timing) {
+            static double total = 0;
+            const double now    = sd_metal_timing::epoch_seconds();
+            total += (now - t_build) * 1000.0;
+            fprintf(stderr, "[%.3f] conv2d graph %s: %.1f ms (builds %zu, total %.1f ms)\n", now, key, (now - t_build) * 1000.0,
+                    k->entries.size(), total);
+        }
         return raw;
     }
 

@@ -24,6 +24,10 @@
 #include <IOKit/IOKitLib.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -160,6 +164,23 @@ extern "C" const char* nnck_context_last_error(const nnck_context* context) {
 
 namespace {
 
+    // SD_METAL_PIPELINE_TIMING=1: every lookup that took longer than 1 ms (a pipeline built, not a cache
+    // hit) goes to stderr with the wall clock and the running total of build time in this process.
+    void pipeline_time(const char* what, double ms) {
+        static const bool enabled = [] {
+            const char* flag = std::getenv("SD_METAL_PIPELINE_TIMING");
+            return flag && std::strcmp(flag, "0") != 0;
+        }();
+        static double total = 0;
+        static int builds   = 0;
+        if (!enabled || ms < 1.0)
+            return;
+        total += ms;
+        builds += 1;
+        const double now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+        fprintf(stderr, "[%.3f] nnck pipeline %s: %.1f ms (builds %d, total %.1f ms)\n", now, what, ms, builds, total);
+    }
+
     // Runs a cache lookup with the error state of nnc_error.cpp armed: a Metal
     // compile error or a precondition inside the generators marks the shape
     // as failed instead of trapping. Call with the context mutex held.
@@ -171,7 +192,9 @@ namespace {
         }
         nnck_error_clear();
         auto* pool    = NS::AutoreleasePool::alloc()->init();
+        const auto t0 = std::chrono::steady_clock::now();
         auto* value   = lookup();
+        pipeline_time(what, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         const bool ok = value && !nnck_error_failed() && complete(value);
         pool->release();
         if (!ok) {
