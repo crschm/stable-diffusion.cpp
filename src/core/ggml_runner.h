@@ -81,6 +81,10 @@ struct GGMLRunnerContext {
     SDAttentionType attn_type                                        = SDAttentionType::DEFAULT;
     bool requantize_to_i8                                            = false;
     float linear_scale                                               = 0.f;
+    // Ask the next INT8 linears for an F16 output (SD_I8_OUTPUT_F16). The
+    // builder takes it only where the backend has a kernel for it (Metal with
+    // nnc) and the linear has no input scale or weight adapter; else F32.
+    bool i8_output_f16                                               = false;
     float conv_scale                                                 = 0.f;
     float attn_scale                                                 = 0.f;
     bool conv2d_direct_enabled                                       = false;

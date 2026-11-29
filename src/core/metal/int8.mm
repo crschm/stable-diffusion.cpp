@@ -26,6 +26,7 @@ namespace sd_metal {
         id<MTLComputePipelineState> lora_stats   = nil;
         id<MTLComputePipelineState> lora_summary = nil;
         id<MTLComputePipelineState> lora_quant   = nil;
+        id<MTLComputePipelineState> f16_to_f32   = nil;
         ggml_ext_metal_buffer_fn buffer          = nullptr;
         ggml_ext_metal_submit_fn submit          = nullptr;
         // NAInt8MatMul of libccv/nnc (third_party/nnc-kernels) on GPUs with
@@ -43,6 +44,7 @@ namespace sd_metal {
             [lora_stats release];
             [lora_summary release];
             [lora_quant release];
+            [f16_to_f32 release];
         }
     };
 
@@ -84,6 +86,7 @@ namespace sd_metal {
         SDI8Operation op = {};
         int group        = 0;
         bool linear      = false;
+        bool f16_output  = false;  // SD_I8_OUTPUT_F16: nnc native path only
     };
 
     static bool dimensions(const ggml_tensor* node) {
@@ -92,19 +95,35 @@ namespace sd_metal {
 
     static bool supports_i8(ggml_backend_dev_t, const ggml_tensor* node, void* user_data) {
         SDI8Operation op;
-        if (!sd_ggml_i8_describe(node, &op) || !dimensions(node) || op.k() > INT_MAX ||
+        bool f16_output = false;
+        if (!sd_ggml_i8_describe_output(node, &op, &f16_output) || !dimensions(node) || op.k() > INT_MAX ||
             uint64_t(op.k()) * ggml_nrows(node) > UINT32_MAX)
             return false;
+        // F16 output: only nnc's native kernel writes it (no codebook, weight
+        // scales, more rows than its small-M path takes, input already packed
+        // or rotated with group 256 so the quantizer never falls back).
+        if (f16_output) {
+            const auto* kernels = static_cast<Kernels*>(user_data);
+            const bool packed   = op.input->type == GGML_TYPE_I8 && op.packed;
+            const bool rotated  = op.input->type == GGML_TYPE_F32 && op.group_size == 256;
+            if (!kernels->nnc || op.codebook || !op.weight_scale || ggml_nrows(node) < 64 || !(packed || rotated))
+                return false;
+        }
         const auto decode = static_cast<Kernels*>(user_data)->decode_w4a8;
         return !op.codebook || (decode.maxTotalThreadsPerThreadgroup >= 128 &&
                                 op.decoded_weight_bytes() <= UINT32_MAX &&
                                 op.decoded_weight_bytes() <= decode.device.maxBufferLength);
     }
 
-    static bool supports_convrot(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+    static bool supports_convrot(ggml_backend_dev_t, const ggml_tensor* node, void* user_data) {
         int group;
-        return sd_ggml_convrot_describe(node, &group) && dimensions(node->src[0]) &&
-               uint64_t(ggml_nelements(node->src[0])) <= UINT32_MAX;
+        // F16 sources are widened to F32 in the workspace first (element count a
+        // multiple of 4 for the half4 kernel).
+        if (!sd_ggml_convrot_describe_any(node, &group) || !dimensions(node->src[0]) ||
+            uint64_t(ggml_nelements(node->src[0])) > UINT32_MAX)
+            return false;
+        return node->src[0]->type == GGML_TYPE_F32 ||
+               (static_cast<Kernels*>(user_data)->f16_to_f32 && ggml_nelements(node->src[0]) % 4 == 0);
     }
 
     static size_t aligned(size_t bytes) {
@@ -125,18 +144,20 @@ namespace sd_metal {
         nnck_int8_matmul_plan plan = {};
     };
 
-    static NNCPath nnc_path(Kernels* kernels, const ggml_tensor* node, bool linear, const SDI8Operation& op, int group) {
+    static NNCPath nnc_path(Kernels* kernels, const ggml_tensor* node, bool linear, const SDI8Operation& op, int group, bool f16_output = false) {
         NNCPath path;
         if (!kernels->nnc)
             return path;
         const auto* input = linear ? op.input : node->src[0];
         const auto k      = uint32_t(input->ne[0]);
         const auto rows   = uint32_t(linear ? ggml_nrows(node) : ggml_nrows(input));
-        path.fused_rotation = input->type == GGML_TYPE_F32 && group == 256;
+        // An F16 ConvRot source is widened to F32 before the quantizer (encode).
+        path.fused_rotation = (input->type == GGML_TYPE_F32 || (!linear && input->type == GGML_TYPE_F16)) && group == 256;
         if (linear) {
             if (!op.weight_scale)
                 return path;
-            const nnck_int8_matmul_params params = {rows, uint32_t(node->ne[0]), k, NNCK_IO_FP32, uint8_t(op.bias ? 1 : 0), uint8_t(path.fused_rotation)};
+            const nnck_int8_matmul_params params = {rows, uint32_t(node->ne[0]), k, NNCK_IO_FP32, uint8_t(op.bias ? 1 : 0), uint8_t(path.fused_rotation),
+                                                    uint8_t(f16_output ? 1 : 0)};
             path.use = nnck_int8_matmul_plan_get(kernels->nnc, &params, &path.plan) != 0;
         } else {
             path.use = nnck_int8_quantize_get(kernels->nnc, rows, k, NNCK_IO_FP32, uint8_t(path.fused_rotation), &path.plan.quantize) != 0;
@@ -153,21 +174,24 @@ namespace sd_metal {
     static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void* user_data) {
         auto* node = nodes[0];
         SDI8Operation op;
-        const bool linear  = sd_ggml_i8_describe(node, &op);
+        bool f16_output    = false;
+        const bool linear  = sd_ggml_i8_describe_output(node, &op, &f16_output);
         const auto* input  = linear ? op.input : node->src[0];
         const int64_t rows = linear ? ggml_nrows(node) : ggml_nrows(input);
         int group;
         if (linear) {
             group = op.group_size;
-        } else if (!sd_ggml_convrot_describe(node, &group)) {
+        } else if (!sd_ggml_convrot_describe_any(node, &group)) {
             return GGML_STATUS_FAILED;
         }
         *bytes = aligned(sd_ggml_modulate_workspace_size(node));
+        if (!linear && input->type == GGML_TYPE_F16)
+            *bytes += aligned(size_t(ggml_nelements(input)) * sizeof(float));
         if (linear)
             *bytes += aligned(op.decoded_weight_bytes());
-        if (input->type == GGML_TYPE_F32) {
+        if (input->type == GGML_TYPE_F32 || (!linear && input->type == GGML_TYPE_F16)) {
             if (group > 1)
-                *bytes += aligned(ggml_nbytes(input));
+                *bytes += aligned(size_t(ggml_nelements(input)) * sizeof(float));
             if (linear)
                 *bytes += packed_size(input->ne[0], rows);
         }
@@ -213,16 +237,39 @@ namespace sd_metal {
         const size_t output_scratch = sd_ggml_modulate_workspace_size(e.node);
         if (output_scratch && !scratch(output_scratch, output))
             return GGML_STATUS_FAILED;
+        // F16 ConvRot source: widen to F32 in the workspace, then the F32 path.
+        bool f32_input = input->type == GGML_TYPE_F32;
+        if (!e.linear && input->type == GGML_TYPE_F16) {
+            ggml_ext_metal_buffer widened;
+            const uint32_t count4 = uint32_t(ggml_nelements(input) / 4);
+            if (!scratch(size_t(ggml_nelements(input)) * sizeof(float), widened))
+                return GGML_STATUS_FAILED;
+            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+            [encoder setComputePipelineState:kernels->f16_to_f32];
+            set_buffer(encoder, x, 0);
+            set_buffer(encoder, widened, 1);
+            [encoder setBytes:&count4 length:sizeof(count4) atIndex:2];
+            [encoder dispatchThreads:MTLSizeMake(count4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [encoder endEncoding];
+            x         = widened;
+            f32_input = true;
+        }
 
-        auto nnc = nnc_path(kernels, e.node, e.linear, e.op, e.group);
+        auto nnc = nnc_path(kernels, e.node, e.linear, e.op, e.group, e.f16_output);
         // The unrotated quantizer reads rows as float4 when k % 4 == 0.
-        if (nnc.use && input->type == GGML_TYPE_F32 && e.group <= 1 && k % 4 == 0 && x.offset % 16 != 0)
+        if (nnc.use && f32_input && e.group <= 1 && k % 4 == 0 && x.offset % 16 != 0)
             nnc.use = false;
+        // sd.cpp's own kernel writes F32 only; supports_i8 admits F16 nodes
+        // only where nnc's plan exists, so this is a refused plan.
+        if (e.f16_output && !(nnc.use && !nnc.plan.small_m)) {
+            NSLog(@"sd.cpp Metal INT8: F16-output linear without an nnc plan: %s", kernels->nnc ? nnck_context_last_error(kernels->nnc) : "no nnc");
+            return GGML_STATUS_FAILED;
+        }
 
-        if (input->type == GGML_TYPE_F32) {
+        if (f32_input) {
             rotated = x;
             const bool rotate = e.group > 1 && !(nnc.use && nnc.fused_rotation);
-            if (rotate && !scratch(ggml_nbytes(input), rotated))
+            if (rotate && !scratch(size_t(ggml_nelements(input)) * sizeof(float), rotated))
                 return GGML_STATUS_FAILED;
             packed = output;
             if (e.linear && !scratch(packed_size(k, rows), packed))
@@ -365,10 +412,10 @@ namespace sd_metal {
 
     static ggml_status execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int, void*, void* user_data) {
         Execution e = {context, nodes[0], static_cast<Kernels*>(user_data)};
-        e.linear    = sd_ggml_i8_describe(e.node, &e.op);
+        e.linear    = sd_ggml_i8_describe_output(e.node, &e.op, &e.f16_output);
         if (e.linear) {
             e.group = e.op.group_size;
-        } else if (!sd_ggml_convrot_describe(e.node, &e.group)) {
+        } else if (!sd_ggml_convrot_describe_any(e.node, &e.group)) {
             return GGML_STATUS_FAILED;
         }
         return e.kernels->submit(context->backend, encode, &e);
@@ -470,6 +517,7 @@ void sd_ggml_register_metal_i8(ggml_backend_dev_t device) {
         kernels->lora_stats   = pipeline(@"sd_i8_lora_stats");
         kernels->lora_summary = pipeline(@"sd_i8_lora_summary");
         kernels->lora_quant   = pipeline(@"sd_i8_lora_quantize");
+        kernels->f16_to_f32   = pipeline(@"sd_i8_f16_to_f32");
         [library release];
         if (!kernels->rotate || !kernels->quantize || !kernels->multiply ||
             kernels->quantize.threadExecutionWidth != 32 || kernels->multiply.threadExecutionWidth != 32 ||

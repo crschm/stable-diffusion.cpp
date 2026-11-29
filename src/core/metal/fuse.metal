@@ -74,19 +74,14 @@ struct SwigluQuantParams {
     uint rows;
 };
 
-kernel void sd_swiglu_quantize_h256(device const char* src [[buffer(0)]],
-                                    device char* dst [[buffer(1)]],
-                                    constant SwigluQuantParams& p [[buffer(2)]],
-                                    uint tid [[thread_index_in_threadgroup]],
-                                    ushort sgid [[simdgroup_index_in_threadgroup]],
-                                    ushort lane_id [[thread_index_in_simdgroup]],
-                                    uint3 tgid [[threadgroup_position_in_grid]]) {
-    threadgroup float scratch[8];
+template <typename T>
+static inline void swiglu_quantize_h256(device const char* src, device char* dst, constant SwigluQuantParams& p, uint tid,
+                                        ushort sgid, ushort lane_id, uint3 tgid, threadgroup float* scratch) {
     const uint row = tgid.x;
     if (row >= p.rows)
         return;
-    device const float* gate = (device const float*)(src + ulong(row) * p.src_row);
-    device const float* up   = gate + SWQ_K;
+    device const T* gate = (device const T*)(src + ulong(row) * p.src_row);
+    device const T* up   = gate + SWQ_K;
     float local_max          = 0.0f;
     const uint groups_per_simd = (SWQ_K / 256 + 8 - 1) / 8;
     float4 rotated[64];
@@ -101,8 +96,8 @@ kernel void sd_swiglu_quantize_h256(device const char* src [[buffer(0)]],
             if (group < SWQ_K / 256) {
                 float s[4];
                 for (uint e = 0; e < 4; ++e) {
-                    const float x0   = gate[k + e];
-                    const float x1   = up[k + e];
+                    const float x0   = float(gate[k + e]);
+                    const float x1   = float(up[k + e]);
                     const float silu = x0 / (1.0f + exp(-x0));
                     s[e]             = silu * x1;
                 }
@@ -165,6 +160,24 @@ kernel void sd_swiglu_quantize_h256(device const char* src [[buffer(0)]],
             }
         }
     }
+}
+
+// F32 gate/up (as before) and F16 gate/up (the nnc linear's F16 output, then
+// SWIGLU in F16 and a CPY to F32 that this kernel skips): same arithmetic in F32.
+kernel void sd_swiglu_quantize_h256(device const char* src [[buffer(0)]], device char* dst [[buffer(1)]],
+                                    constant SwigluQuantParams& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+                                    ushort sgid [[simdgroup_index_in_threadgroup]], ushort lane_id [[thread_index_in_simdgroup]],
+                                    uint3 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup float scratch[8];
+    swiglu_quantize_h256<float>(src, dst, p, tid, sgid, lane_id, tgid, scratch);
+}
+
+kernel void sd_swiglu_quantize_h256_f16(device const char* src [[buffer(0)]], device char* dst [[buffer(1)]],
+                                        constant SwigluQuantParams& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+                                        ushort sgid [[simdgroup_index_in_threadgroup]], ushort lane_id [[thread_index_in_simdgroup]],
+                                        uint3 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup float scratch[8];
+    swiglu_quantize_h256<half>(src, dst, p, tid, sgid, lane_id, tgid, scratch);
 }
 
 // NORM -> MUL(row) -> quantize_i8_convrot(256) for rows of 4096: the

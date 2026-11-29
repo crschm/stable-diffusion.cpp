@@ -421,7 +421,7 @@ static bool i8_shape(const SDI8Operation& op, const int64_t* shape) {
     return scale_matches(op.input_scale, rows) && scale_matches(op.weight_scale, w->ne[1]) && scale_matches(op.bias, w->ne[1]);
 }
 
-static constexpr int i8_flags = SD_I8_PACKED | SD_I8_INPUT_SCALE | SD_I8_WEIGHT_SCALE | SD_I8_BIAS | SD_I8_WEIGHT_W4;
+static constexpr int i8_flags = SD_I8_PACKED | SD_I8_INPUT_SCALE | SD_I8_WEIGHT_SCALE | SD_I8_BIAS | SD_I8_WEIGHT_W4 | SD_I8_OUTPUT_F16;
 
 static bool i8_operands(ggml_tensor* const* inputs, int count, const SDI8Attributes& attr, SDI8Operation* op) {
     if (count < 2 || (attr.flags & ~i8_flags))
@@ -450,7 +450,7 @@ static bool i8_infer(ggml_tensor* const* inputs, int count, const void* attribut
     SDI8Operation op;
     if (!i8_operands(inputs, count, attr, &op))
         return false;
-    output->type  = GGML_TYPE_F32;
+    output->type  = (attr.flags & SD_I8_OUTPUT_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
     output->ne[0] = op.weight->ne[1];
     std::memcpy(output->ne + 1, attr.shape, sizeof(attr.shape));
     return true;
@@ -479,7 +479,10 @@ static bool requantize_i8_infer(ggml_tensor* const* inputs, int count, const voi
 static bool convrot_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* output) {
     int32_t group;
     std::memcpy(&group, attributes, sizeof(group));
-    if (count != 1 || inputs[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[0]) || !sd_ggml_valid_convrot_group(group) || inputs[0]->ne[0] <= 0 || inputs[0]->ne[0] % group)
+    // F16 input (Metal only, see sd_ggml_convrot_describe_any): the F16 output of an
+    // nnc linear quantized without a cast to F32.
+    if (count != 1 || (inputs[0]->type != GGML_TYPE_F32 && inputs[0]->type != GGML_TYPE_F16) || !ggml_is_contiguous(inputs[0]) ||
+        !sd_ggml_valid_convrot_group(group) || inputs[0]->ne[0] <= 0 || inputs[0]->ne[0] % group)
         return false;
     const int64_t k = inputs[0]->ne[0], rows = ggml_nrows(inputs[0]);
     int64_t height;
@@ -513,10 +516,18 @@ ggml_ext_op_t sd_ggml_convrot_op() {
 }
 
 bool sd_ggml_i8_describe(const ggml_tensor* node, SDI8Operation* op) {
-    if (!node || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || ggml_ext_op_get(node) != sd_ggml_i8_op())
+    bool f16_output = false;
+    return sd_ggml_i8_describe_output(node, op, &f16_output) && !f16_output;
+}
+
+bool sd_ggml_i8_describe_output(const ggml_tensor* node, SDI8Operation* op, bool* f16_output) {
+    if (!node || !ggml_is_contiguous(node) || ggml_ext_op_get(node) != sd_ggml_i8_op())
         return false;
     SDI8Attributes attr;
     std::memcpy(&attr, ggml_ext_op_attributes(node), sizeof(attr));
+    *f16_output = (attr.flags & SD_I8_OUTPUT_F16) != 0;
+    if (node->type != (*f16_output ? GGML_TYPE_F16 : GGML_TYPE_F32))
+        return false;
     if (std::memcmp(attr.shape, node->ne + 1, sizeof(attr.shape)))
         return false;
     int count = 0;
@@ -526,6 +537,10 @@ bool sd_ggml_i8_describe(const ggml_tensor* node, SDI8Operation* op) {
 }
 
 bool sd_ggml_convrot_describe(const ggml_tensor* node, int* group) {
+    return sd_ggml_convrot_describe_any(node, group) && node->src[0]->type == GGML_TYPE_F32;
+}
+
+bool sd_ggml_convrot_describe_any(const ggml_tensor* node, int* group) {
     if (!node || !node->src[0] || !ggml_is_contiguous(node))
         return false;
     if (ggml_ext_op_get(node) == sd_ggml_convrot_op())

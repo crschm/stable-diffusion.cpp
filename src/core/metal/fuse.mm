@@ -311,22 +311,41 @@ namespace sd_metal_fuse {
             return 0;
         const auto* src = glu->src[0];
         const int64_t k = glu->ne[0];
-        return src->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 && src->nb[0] == sizeof(float) && src->ne[0] == 2 * k &&
-                       src->nb[1] % 16 == 0 && ggml_is_contiguous(glu) && ggml_nrows(src) == ggml_nrows(glu) &&
-                       src->ne[2] * src->ne[3] == 1 && k % 256 == 0 && k <= 65536 && ggml_nrows(glu) <= INT32_MAX
-                   ? 2
-                   : 0;
+        const bool shape = src->ne[0] == 2 * k && src->nb[1] % 16 == 0 && ggml_is_contiguous(glu) && ggml_nrows(src) == ggml_nrows(glu) &&
+                           src->ne[2] * src->ne[3] == 1 && k % 256 == 0 && k <= 65536 && ggml_nrows(glu) <= INT32_MAX;
+        return src->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 && src->nb[0] == sizeof(float) && shape ? 2 : 0;
     }
 
-    static id<MTLComputePipelineState> swiglu_quantize_pipeline(Kernels* kernels, uint32_t k) {
+    // SWIGLU(F16) -> quantize_i8_convrot(256) of the F16 SWIGLU: the F16 gate/up
+    // output of the nnc linear (SD_I8_OUTPUT_F16), quantized in F32 arithmetic
+    // without the F16 SWIGLU tensor.
+    static int swiglu_quantize_f16_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
+        if (first + 1 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)))
+            return 0;
+        const auto* glu   = node_at(graph, first);
+        const auto* quant = node_at(graph, first + 1);
+        int group         = 0;
+        if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->op_params[1] != 0 || glu->src[1] ||
+            !sd_ggml_convrot_describe_any(quant, &group) || group != 256 || quant->src[0] != glu)
+            return 0;
+        const auto* src = glu->src[0];
+        const int64_t k = glu->ne[0];
+        const bool shape = src->ne[0] == 2 * k && src->nb[1] % 16 == 0 && ggml_is_contiguous(glu) && ggml_nrows(src) == ggml_nrows(glu) &&
+                           src->ne[2] * src->ne[3] == 1 && k % 256 == 0 && k <= 65536 && ggml_nrows(glu) <= INT32_MAX;
+        return src->type == GGML_TYPE_F16 && glu->type == GGML_TYPE_F16 && src->nb[0] == 2 && shape ? 2 : 0;
+    }
+
+    static id<MTLComputePipelineState> swiglu_quantize_pipeline(Kernels* kernels, uint32_t k, bool f16) {
         std::lock_guard<std::mutex> lock(kernels->mutex);
-        auto it = kernels->swiglu_quantize.find(k);
+        const uint32_t key = k | (f16 ? 0x80000000u : 0u);
+        auto it = kernels->swiglu_quantize.find(key);
         if (it != kernels->swiglu_quantize.end())
             return it->second;
         MTLFunctionConstantValues* constants = [[MTLFunctionConstantValues alloc] init];
         [constants setConstantValue:&k type:MTLDataTypeUInt atIndex:0];
         NSError* error                       = nil;
-        id<MTLFunction> function             = [kernels->fast newFunctionWithName:@"sd_swiglu_quantize_h256" constantValues:constants error:&error];
+        id<MTLFunction> function             = [kernels->fast newFunctionWithName:(f16 ? @"sd_swiglu_quantize_h256_f16" : @"sd_swiglu_quantize_h256")
+                                                                     constantValues:constants error:&error];
         [constants release];
         id<MTLComputePipelineState> pipeline = function ? [kernels->fast.device newComputePipelineStateWithFunction:function error:&error] : nil;
         [function release];
@@ -335,18 +354,18 @@ namespace sd_metal_fuse {
             [pipeline release];
             pipeline = nil;
         }
-        kernels->swiglu_quantize[k] = pipeline;
+        kernels->swiglu_quantize[key] = pipeline;
         return pipeline;
     }
 
     static ggml_status swiglu_quantize_encode(void* command_buffer, void* user_data) {
         auto& e            = *static_cast<Execution*>(user_data);
         const auto* glu    = e.nodes[0];
-        const auto* quant  = e.nodes[1];
+        const auto* quant  = e.nodes[e.n_nodes - 1];
         const auto* src    = glu->src[0];
         const uint32_t k   = uint32_t(glu->ne[0]);
         const uint64_t rows = uint64_t(ggml_nrows(glu)), padded = (rows + 3) / 4 * 4;
-        auto pipeline      = swiglu_quantize_pipeline(e.kernels, k);
+        auto pipeline      = swiglu_quantize_pipeline(e.kernels, k, src->type == GGML_TYPE_F16);
         if (!pipeline)
             return GGML_STATUS_FAILED;
         ggml_ext_metal_buffer bsrc, bdst, target;
@@ -659,6 +678,10 @@ void sd_ggml_register_metal_fuse(ggml_backend_dev_t device) {
         desc.op      = GGML_OP_GLU;
         desc.match   = swiglu_quantize_match;
         desc.execute = swiglu_quantize_execute;
+        if (enabled("swiglu"))
+            GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        desc.name  = "sd.swiglu_quantize_f16.metal.v1";
+        desc.match = swiglu_quantize_f16_match;
         if (enabled("swiglu"))
             GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         desc.name    = "sd.norm_mul_quantize.metal.v1";

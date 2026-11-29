@@ -33,6 +33,7 @@ NAInt8MatMulKernel::NAInt8MatMulKernel(
   useLeadingDimensions = descriptor.useLeadingDimensions;
   activationQuantizeThreads = descriptor.activationQuantizeThreads;
   activationHadamard256 = descriptor.activationHadamard256;
+  outputFP16 = descriptor.outputFP16;
   CCV_NNC_MFA_PRECONDITION(activationQuantizeThreads > 0 && activationQuantizeThreads % 32 == 0 && activationQuantizeThreads <= 1024);
   groupM = descriptor.groupM;
   groupN = descriptor.groupN;
@@ -92,6 +93,7 @@ std::string NAInt8MatMulKernel::createSource() const noexcept {
   source.SetValue("M_GROUP_START", groupM > 0 ? "(M_block_start / " + std::to_string(groupM) + ") * " + std::to_string(groupM) : "M_block_start");
   source.SetValue("N_GROUP_START", groupN > 0 ? "(N_block_start / " + std::to_string(groupN) + ") * " + std::to_string(groupN) : "N_block_start");
   source.SetValue("IO_TYPE", ioPrecision.name());
+  source.SetValue("OUT_TYPE", outputFP16 ? std::string("half") : std::string(ioPrecision.name()));
   source.SetValue("LEADING_DIMENSION_CONSTANTS", useLeadingDimensions ? "constant uint A_leading_dimension [[function_constant(22)]];\nconstant uint C_leading_dimension [[function_constant(23)]];\n" : "");
   source.SetValue("QUANTIZATION_BASES", useLeadingDimensions ? "  const uint src_base = row * A_leading_dimension;\n  const uint dst_base = row * K;\n" : "  const uint base = row * K;\n");
   source.SetValue("QUANTIZATION_VECTOR_BASES", useLeadingDimensions ? "    const uint src_vector_base = src_base / 4;\n    const uint dst_vector_base = dst_base / 4;\n" : "    const uint vector_base = row * vectors_per_row;\n");
@@ -411,7 +413,7 @@ __attribute__((always_inline)) inline void multiply_register_tiles(thread regist
 
 template<bool full_m, bool full_n>
 inline void multiply_register(const device int8_t* A, const device int8_t* B,
-    device {{IO_TYPE}}* C, const device {{IO_TYPE}}* A_scale,
+    device {{OUT_TYPE}}* C, const device {{IO_TYPE}}* A_scale,
     const device {{IO_TYPE}}* B_scale,
 )";
     if (useBias)
@@ -463,7 +465,7 @@ inline void multiply_register(const device int8_t* A, const device int8_t* B,
   }
   if (!has_output)
     return;
-  register_tile<{{IO_TYPE}}> output;
+  register_tile<{{OUT_TYPE}}> output;
   #pragma clang loop unroll(full)
   for (short m = 0; m < 2; ++m) {
     #pragma clang loop unroll(full)
@@ -479,7 +481,7 @@ inline void multiply_register(const device int8_t* A, const device int8_t* B,
     if (useBias)
       source += "        if (col < columns) value += float(bias[col]);";
     source += R"(
-        output.fragments[m * 2 + n][i] = {{IO_TYPE}}(value);
+        output.fragments[m * 2 + n][i] = {{OUT_TYPE}}(value);
       }
     }
   }
@@ -506,7 +508,7 @@ inline void multiply_register(const device int8_t* A, const device int8_t* B,
   source += R"(
     device int8_t *A_buf [[buffer(0)]],
     device int8_t *B_buf [[buffer(1)]],
-    device {{IO_TYPE}} *C_buf [[buffer(2)]],
+    device {{OUT_TYPE}} *C_buf [[buffer(2)]],
     device const {{IO_TYPE}} *A_scale_buf [[buffer(3)]],
     device const {{IO_TYPE}} *B_scale_buf [[buffer(4)]],
 )";
@@ -682,7 +684,7 @@ inline void multiply_register(const device int8_t* A, const device int8_t* B,
 )";
   }
   source += R"(
-        mC[size_t(idx[1]) * {{C_LEADING_DIMENSION}} + idx[0]] = ({{IO_TYPE}})value;
+        mC[size_t(idx[1]) * {{C_LEADING_DIMENSION}} + idx[0]] = ({{OUT_TYPE}})value;
       }
     }
   } else {
@@ -722,7 +724,7 @@ inline void multiply_register(const device int8_t* A, const device int8_t* B,
 )";
   }
   source += R"(
-          mC[size_t(row) * {{C_LEADING_DIMENSION}} + col] = ({{IO_TYPE}})value;
+          mC[size_t(row) * {{C_LEADING_DIMENSION}} + col] = ({{OUT_TYPE}})value;
         }
       }
     }

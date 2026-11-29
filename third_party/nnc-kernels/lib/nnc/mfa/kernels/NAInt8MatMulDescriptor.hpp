@@ -24,6 +24,9 @@ struct NAInt8MatMulDescriptor {
   // row-wise quantization. K must be divisible by 256 and <= 65536;
   // weights must be rotated too (this is not the Sylvester WHT).
   bool activationHadamard256 = false;
+  // sd.cpp fork addition: write C in FP16 while activations, scales and bias
+  // keep ioPrecision (FP32 graphs whose consumer reads FP16).
+  bool outputFP16 = false;
   bool loadM = false;
   bool supportIndirectCommandBuffers = false;
 

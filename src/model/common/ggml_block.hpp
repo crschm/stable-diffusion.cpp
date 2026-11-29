@@ -185,7 +185,9 @@ public:
         ggml_tensor* linear_bias = has_weight_scale ? nullptr : b;
         ggml_tensor* out         = nullptr;
         if (w->type == GGML_TYPE_I8) {
-            x                       = ggml_ext_prepare_i8_input(ctx, x);
+            // F16 stays for ggml_ext_linear_i8_tensorwise, which quantizes it directly.
+            if (w4_convrot_kind || !ggml_ext_i8_keeps_f16_input(ctx, x, int8_convrot ? int8_convrot_group_size : 0))
+                x = ggml_ext_prepare_i8_input(ctx, x);
             ggml_tensor* lora_input = x;
             if (ctx->weight_adapter && b != nullptr) {
                 b = ctx->weight_adapter->patch_weight(ctx, b, prefix + "bias");

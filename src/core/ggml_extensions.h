@@ -72,7 +72,11 @@ enum SDI8Flags { SD_I8_PACKED       = 1,
                  SD_I8_INPUT_SCALE  = 2,
                  SD_I8_WEIGHT_SCALE = 4,
                  SD_I8_BIAS         = 8,
-                 SD_I8_WEIGHT_W4    = 16 };
+                 SD_I8_WEIGHT_W4    = 16,
+                 // Output in F16 instead of F32. Only kernels that check it with
+                 // sd_ggml_i8_describe_output take such a node (Metal with nnc);
+                 // sd_ggml_i8_describe refuses it, so other backends never see it.
+                 SD_I8_OUTPUT_F16   = 32 };
 
 struct SDI8Operation {
     const ggml_tensor* weight;
@@ -133,7 +137,13 @@ ggml_ext_op_t sd_ggml_convrot_op();
 
 bool sd_ggml_i8_describe(const ggml_tensor* node, SDI8Operation* operation);
 
+// As sd_ggml_i8_describe, also for nodes with SD_I8_OUTPUT_F16 (f16_output set).
+bool sd_ggml_i8_describe_output(const ggml_tensor* node, SDI8Operation* operation, bool* f16_output);
+
 bool sd_ggml_convrot_describe(const ggml_tensor* node, int* group_size);
+
+// As sd_ggml_convrot_describe, also with an F16 source (only Metal takes those).
+bool sd_ggml_convrot_describe_any(const ggml_tensor* node, int* group_size);
 
 enum SDI8LoRAMergeFlags : uint32_t {
     SD_I8_LORA_CHANGED   = 1,

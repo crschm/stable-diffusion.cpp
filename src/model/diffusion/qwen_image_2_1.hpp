@@ -290,8 +290,14 @@ namespace Qwen {
             h                           = modulate(ctx, h, modulation[2], prefix_length);
             auto fused                  = blocks.find("img_mlp.gate_up");
             if (fused != blocks.end()) {
-                auto gate_up = std::dynamic_pointer_cast<Linear>(fused->second)->forward(ctx, h);
-                h            = ggml_swiglu(ctx->ggml_ctx, gate_up);
+                // The gate/up projection is the largest activation of the block
+                // (2 x intermediate columns): F16 where Metal's nnc kernel writes it,
+                // SWIGLU in F16, quantized from F16 for img_mlp.out (Metal fuses
+                // SWIGLU -> quantize into one kernel).
+                ctx->i8_output_f16 = true;
+                auto gate_up       = std::dynamic_pointer_cast<Linear>(fused->second)->forward(ctx, h);
+                ctx->i8_output_f16 = false;
+                h                  = ggml_swiglu(ctx->ggml_ctx, gate_up);
             } else {
                 auto gate = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.gate_layer"])->forward(ctx, h);
                 h         = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.proj"])->forward(ctx, h);

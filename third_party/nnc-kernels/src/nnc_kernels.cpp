@@ -109,7 +109,7 @@ namespace {
         dispatch->threads[2]      = threads.depth;
     }
 
-    bool describe(uint32_t M, uint32_t N, uint32_t K, uint32_t io, bool bias, bool hadamard, NAInt8MatMulDescriptor* desc) {
+    bool describe(uint32_t M, uint32_t N, uint32_t K, uint32_t io, bool bias, bool hadamard, NAInt8MatMulDescriptor* desc, bool out_fp16 = false) {
         GEMMOperandPrecision p;
         if (!M || !N || !K || !precision(io, &p))
             return false;
@@ -126,6 +126,7 @@ namespace {
         desc->leadingDimensions     = std::nullopt;
         desc->useBias               = bias;
         desc->activationHadamard256 = hadamard;
+        desc->outputFP16            = out_fp16;
         desc->loadM                 = false;
         return true;
     }
@@ -186,8 +187,12 @@ extern "C" int nnck_int8_matmul_plan_get(nnck_context* context, const nnck_int8_
     if (!context || !params || !plan)
         return 0;
     std::lock_guard<std::mutex> lock(context->mutex);
-    if (!describe(params->M, params->N, params->K, params->io, params->bias != 0, params->hadamard256 != 0, &desc)) {
+    if (!describe(params->M, params->N, params->K, params->io, params->bias != 0, params->hadamard256 != 0, &desc, params->out_fp16 != 0)) {
         context->last_error = "int8 matmul: shape not supported";
+        return 0;
+    }
+    if (params->out_fp16 && use_small_m(desc)) {
+        context->last_error = "int8 matmul: FP16 output only on the native path";
         return 0;
     }
     *plan = {};

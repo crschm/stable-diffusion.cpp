@@ -8,13 +8,30 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_runner.h"
+#include "core/util.h"
 
+#include <cstdlib>
 #include <cstring>
 
+// ggml's Metal registry is named "MTL" (GGML_METAL_NAME); the comparison with
+// "Metal" never held, so the Metal-only graph paths below were dead until
+// 2026-11-29 (K/V in FP16 for the nnc attention, skipped to_out scale).
 static bool sd_backend_is_metal(ggml_backend_t backend) {
     const auto dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
     const auto reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "Metal") == 0;
+    const char* name = reg != nullptr ? ggml_backend_reg_name(reg) : nullptr;
+    return name != nullptr && (std::strcmp(name, "MTL") == 0 || std::strcmp(name, "Metal") == 0);
+}
+
+// F16 activations around the nnc INT8 linears on Metal:
+// SD_METAL_F16_IO=0 keeps every linear input and output in F32.
+static bool sd_metal_f16_io(ggml_backend_t backend) {
+    static const bool enabled = [] { const char* v = std::getenv("SD_METAL_F16_IO"); return !v || std::strcmp(v, "0") != 0; }();
+    return enabled && sd_backend_is_metal(backend);
+}
+
+bool ggml_ext_i8_keeps_f16_input(GGMLRunnerContext* runner_ctx, ggml_tensor* x, int convrot_group_size) {
+    return x->type == GGML_TYPE_F16 && convrot_group_size == 256 && !runner_ctx->weight_adapter && sd_metal_f16_io(runner_ctx->backend);
 }
 
 ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
@@ -285,6 +302,18 @@ ggml_tensor* ggml_ext_linear_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                            float scale) {
     auto ctx = runner_ctx->ggml_ctx;
 #ifndef SD_USE_UPSTREAM_GGML
+    // An F16 input (the F16 output of an earlier nnc linear) goes to the ConvRot
+    // quantizer as it is where Metal takes it; otherwise it is cast to F32 first.
+    if (ggml_ext_i8_keeps_f16_input(runner_ctx, x, convrot_group_size)) {
+        int exponent = 0;
+        if (scale == 1.f || (scale > 0.f && std::frexp(scale, &exponent) == 0.5f)) {
+            auto q = ggml_ext_quantize_i8_convrot(runner_ctx, ggml_ext_cont(runner_ctx, x), convrot_group_size);
+            if (q && ggml_backend_supports_op(runner_ctx->backend, q)) {
+                x     = q;
+                scale = 1.f;
+            }
+        }
+    }
     x = ggml_ext_prepare_i8_input(runner_ctx, x);
     // The input scale guards FP16 matmuls against overflow (Qwen Image's to_out, 1/32).
     // Dynamic per-row INT8 quantization is invariant to a power-of-two scale: the
@@ -308,6 +337,28 @@ ggml_tensor* ggml_ext_linear_i8_tensorwise(GGMLRunnerContext* runner_ctx,
     auto mul_mat            = [&](ggml_tensor* input) {
         if (input->type == GGML_TYPE_F32 && convrot_group_size > 0) {
             input = ggml_ext_quantize_i8_convrot(runner_ctx, input, convrot_group_size);
+        }
+        // F16 output where the caller asked for it and Metal's nnc kernel takes
+        // the node (SD_METAL_F16_IO=0 keeps F32); otherwise the F32 node.
+        if (runner_ctx->i8_output_f16) {
+            const char* refused = scale != 1.f ? "input scale" : runner_ctx->weight_adapter ? "weight adapter" : !sd_metal_f16_io(runner_ctx->backend) ? "not Metal or SD_METAL_F16_IO=0" : nullptr;
+            ggml_tensor* out = nullptr;
+            if (!refused) {
+                out = ggml_ext_mul_mat_i8_tensorwise(runner_ctx, w, input, weight_scale, fused_bias, convrot_group_size,
+                                                     nullptr, nullptr, nullptr, true);
+                if (!out || !ggml_backend_supports_op(runner_ctx->backend, out))
+                    refused = "no backend kernel", out = nullptr;
+            }
+            static bool logged_take = false, logged_refuse = false;
+            if (out && !logged_take) {
+                logged_take = true;
+                LOG_INFO("INT8 linear: F16 output on %s", ggml_backend_name(runner_ctx->backend));
+            } else if (!out && !logged_refuse) {
+                logged_refuse = true;
+                LOG_INFO("INT8 linear: F16 output refused (%s), F32", refused);
+            }
+            if (out)
+                return out;
         }
         return ggml_ext_mul_mat_i8_tensorwise(runner_ctx, w, input, weight_scale, fused_bias, convrot_group_size);
     };
@@ -1148,14 +1199,15 @@ ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                             int group,
                                             ggml_tensor* xs,
                                             ggml_tensor* codebook,
-                                            ggml_tensor* relative_scale) {
+                                            ggml_tensor* relative_scale,
+                                            bool f16_output) {
     auto ctx = runner_ctx->ggml_ctx;
     if (!w || !x || (codebook == nullptr) != (relative_scale == nullptr))
         return nullptr;
     const auto* logical = x;
     if (x->type == GGML_TYPE_I8 && !xs) {
         int packed_group;
-        if (!sd_ggml_convrot_describe(x, &packed_group) || packed_group != group)
+        if (!sd_ggml_convrot_describe_any(x, &packed_group) || packed_group != group)
             return nullptr;
         logical = x->src[0];
     }
@@ -1178,6 +1230,9 @@ ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
         attr.flags |= SD_I8_WEIGHT_W4;
         inputs[count++] = codebook;
         inputs[count++] = relative_scale;
+    }
+    if (f16_output) {
+        attr.flags |= SD_I8_OUTPUT_F16;
     }
     return ggml_ext_op_create(ctx, sd_ggml_i8_op(), inputs, count, &attr);
 }

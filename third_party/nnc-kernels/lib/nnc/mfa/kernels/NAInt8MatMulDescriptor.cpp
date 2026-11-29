@@ -35,6 +35,7 @@ bool NAInt8MatMulDescriptor::operator==(const NAInt8MatMulDescriptor& rhs) const
     (loadM || aScaleBatchStride == rhs.aScaleBatchStride) &&
     useBias == rhs.useBias &&
     activationHadamard256 == rhs.activationHadamard256 &&
+    outputFP16 == rhs.outputFP16 &&
     loadM == rhs.loadM &&
     supportIndirectCommandBuffers == rhs.supportIndirectCommandBuffers &&
     simd_all(lhsMatrixDimensions == rhsMatrixDimensions);
@@ -64,6 +65,7 @@ std::size_t std::hash<NAInt8MatMulDescriptor>::operator()(const NAInt8MatMulDesc
   seed = combine_32(seed, hash.activationHadamard256 ? 1 : 0);
   seed = combine_32(seed, hash.loadM ? 1 : 0);
   seed = combine_32(seed, hash.supportIndirectCommandBuffers ? 1 : 0);
+  seed = combine_32(seed, hash.outputFP16 ? 1 : 0);
   return seed;
 }
 

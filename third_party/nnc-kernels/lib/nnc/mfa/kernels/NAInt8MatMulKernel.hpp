@@ -21,6 +21,7 @@ struct NAInt8MatMulKernel {
   bool useLeadingDimensions;
   uint16_t activationQuantizeThreads;
   bool activationHadamard256;
+  bool outputFP16;
   uint32_t groupM;
   uint32_t groupN;
 

@@ -90,6 +90,12 @@ namespace {
              auto gu = input(ctx, in, random_values(size_t(24576) * 1024, 6, 2.f), 24576, 1024);
              return convrot(ctx, ggml_swiglu(ctx, gu));
          }},
+        {"swiglu_f16_quantize", true, 12288, 1024,
+         [](ggml_context* ctx, ggml_backend_t, auto& in) {
+             // The F16 gate/up output of an nnc linear (SD_I8_OUTPUT_F16): SWIGLU in F16, quantized from F16.
+             auto gu = ggml_cast(ctx, input(ctx, in, random_values(size_t(24576) * 1024, 6, 2.f), 24576, 1024), GGML_TYPE_F16);
+             return convrot(ctx, ggml_swiglu(ctx, gu));
+         }},
         {"gated_residual", false, 0, 0,
          [](ggml_context* ctx, ggml_backend_t, auto& in) {
              auto h = input(ctx, in, random_values(size_t(4096) * 4096, 7, 2.f), 4096, 4096);

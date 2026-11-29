@@ -51,6 +51,10 @@ typedef struct {
     // Hadamard matrix (H4 Kronecker power, normalised by 1/16) before
     // quantizing; the weights must be rotated the same way (ConvRot).
     uint8_t hadamard256;
+    // Write the output in FP16 whatever io is (activations, scales and bias
+    // stay in io). Native path only: a shape that takes the small-M path is
+    // refused. Addition of this fork, not in ccv.
+    uint8_t out_fp16;
 } nnck_int8_matmul_params;
 
 typedef struct {

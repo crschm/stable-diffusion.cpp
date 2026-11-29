@@ -268,3 +268,13 @@ kernel void sd_i8_multiply(device const char* weight [[buffer(0)]],
         }
     }
 }
+
+// F16 source of a ConvRot quantization (the F16 output of an nnc linear, when
+// no fusion takes it) widened to F32 in front of the F32 quantizers.
+kernel void sd_i8_f16_to_f32(device const half4* input [[buffer(0)]],
+                             device float4* output [[buffer(1)]],
+                             constant uint& count4 [[buffer(2)]],
+                             uint id [[thread_position_in_grid]]) {
+    if (id < count4)
+        output[id] = float4(input[id]);
+}

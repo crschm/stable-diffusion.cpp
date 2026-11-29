@@ -277,7 +277,8 @@ ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                             int group_size,
                                             ggml_tensor* input_scale    = nullptr,
                                             ggml_tensor* codebook       = nullptr,
-                                            ggml_tensor* relative_scale = nullptr);
+                                            ggml_tensor* relative_scale = nullptr,
+                                            bool f16_output             = false);
 
 ggml_tensor* ggml_ext_quantize_i8_convrot(GGMLRunnerContext* runner_ctx, ggml_tensor* input, int group_size);
 
@@ -350,6 +351,10 @@ ggml_tensor* ggml_ext_prepare_linear_weight(GGMLRunnerContext* runner_ctx,
                                             bool force_prec_f32);
 
 ggml_tensor* ggml_ext_prepare_i8_input(GGMLRunnerContext* runner_ctx, ggml_tensor* x);
+
+// Whether an INT8 linear with this ConvRot group quantizes the F16 input x without
+// a cast to F32 (Metal, SD_METAL_F16_IO not 0, no weight adapter).
+bool ggml_ext_i8_keeps_f16_input(GGMLRunnerContext* runner_ctx, ggml_tensor* x, int convrot_group_size);
 
 bool ggml_ext_force_prec_f32(GGMLRunnerContext* runner_ctx,
                              bool requested,
