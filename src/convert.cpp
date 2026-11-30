@@ -151,9 +151,10 @@ static bool collect_tensors_for_export(ModelLoader& model_loader,
 
 static size_t export_tensor_nbytes(const TensorExportInfo& info) {
     TensorStorage output_storage = info.storage;
-    // An INT8 weight is quantized from F32 rows; the budget counts that buffer.
+    // An INT8 weight is quantized from F32 rows into an I8 buffer; the budget counts both.
     output_storage.type = info.is_int8() ? GGML_TYPE_F32 : info.type;
-    return static_cast<size_t>(output_storage.nbytes());
+    const size_t bytes  = static_cast<size_t>(output_storage.nbytes());
+    return info.is_int8() ? bytes + bytes / 4 : bytes;
 }
 
 static std::string int8_marker_json(int convrot_group) {
@@ -177,7 +178,7 @@ static std::string module_name_of_weight(const std::string& weight_name) {
 // The rotation is the runtime's own (sd_ggml_rotate_convrot), so weights and
 // activations turn by the same matrix. `values` holds `rows` x `width` F32 values;
 // it is rotated in place.
-static void quantize_int8_rows(float* values,
+static bool quantize_int8_rows(float* values,
                                int64_t rows,
                                int64_t width,
                                int convrot_group,
@@ -191,12 +192,18 @@ static void quantize_int8_rows(float* values,
             amax = std::max(amax, std::fabs(w[i]));
         }
         const float scale = amax / 127.f;
-        scales[row]       = scale;
-        int8_t* q         = quant + row * width;
+        if (!std::isfinite(scale)) {
+            return false;
+        }
+        scales[row] = scale;
+        int8_t* q   = quant + row * width;
         for (int64_t i = 0; i < width; i++) {
-            q[i] = scale == 0.f ? 0 : static_cast<int8_t>(std::clamp(std::nearbyint(w[i] / scale), -127.f, 127.f));
+            // NaN fails both comparisons of std::clamp; it becomes 0 instead of an undefined cast.
+            const float v = scale == 0.f ? 0.f : std::nearbyint(w[i] / scale);
+            q[i]          = std::isnan(v) ? 0 : static_cast<int8_t>(std::clamp(v, -127.f, 127.f));
         }
     }
+    return true;
 }
 
 static TensorWritePlan tensor_write_plan_from_export_info(const TensorExportInfo& info, const std::string& name) {
@@ -315,7 +322,8 @@ static bool export_tensor_from_memory(const TensorExportInfo& info,
         return false;
     }
     const TensorStorage& storage = info.storage;
-    out.resize(export_tensor_nbytes(info));
+    // INT8: the F32 rows only; export_tensor_nbytes also budgets the I8 output.
+    out.resize(info.is_int8() ? static_cast<size_t>(storage.nelements()) * sizeof(float) : export_tensor_nbytes(info));
     if (out.size() > 0) {
         std::vector<float> imatrix;
         if (!info.is_int8()) {
@@ -342,8 +350,11 @@ static bool write_int8_export(const StreamingModelWriter& writer,
     const int64_t rows           = info.storage.ne[1];
     std::vector<int8_t> quant(static_cast<size_t>(width * rows));
     std::vector<float> scales(static_cast<size_t>(rows));
-    quantize_int8_rows(reinterpret_cast<float*>(job.data.data()), rows, width, info.convrot_group,
-                       quant.data(), scales.data());
+    if (!quantize_int8_rows(reinterpret_cast<float*>(job.data.data()), rows, width, info.convrot_group,
+                            quant.data(), scales.data())) {
+        *error = "tensor '" + info.storage.name + "' has a non-finite value; INT8 needs finite weights";
+        return false;
+    }
     const std::string marker = int8_marker_json(info.convrot_group);
     return writer.write_tensor(output, info.plan_index, reinterpret_cast<const uint8_t*>(quant.data()), quant.size(), error) &&
            writer.write_tensor(output, info.plan_index + 1, reinterpret_cast<const uint8_t*>(scales.data()),
