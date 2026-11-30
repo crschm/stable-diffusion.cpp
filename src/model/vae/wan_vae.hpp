@@ -81,6 +81,23 @@ namespace WAN {
             int lp2 = 2 * std::get<0>(padding);
             int rp2 = 0;
 
+            if (cache_x == nullptr && x->ne[2] == 1 && w->ne[2] > 1 && lp2 == w->ne[2] - 1 &&
+                std::get<0>(stride) == 1 && std::get<0>(dilation) == 1 &&
+                !ctx->circular_x_enabled && !ctx->circular_y_enabled) {
+                // Single frame without a cache: the causal padding puts KD-1 zero frames before x, so only
+                // the last temporal tap sees data. Convolve with that slice as a 2D convolution (Draw Things
+                // builds the Wan 2.1 decoder for one frame the same way: 3x3 kernels from weight[:, :, 2]).
+                // Exact: the dropped taps multiply zeros. Avoids the padded copy and the scalar conv_3d kernel.
+                ggml_tensor* w_last = ggml_view_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], 1, w->ne[3],
+                                                   w->nb[1], w->nb[2], w->nb[3], (w->ne[2] - 1) * w->nb[2]);
+                w_last              = ggml_cont(ctx->ggml_ctx, w_last);
+                return ggml_ext_conv_3d(ctx, x, w_last, b, in_channels,
+                                        std::get<2>(stride), std::get<1>(stride), 1,
+                                        lp0, lp1, 0,
+                                        std::get<2>(dilation), std::get<1>(dilation), 1,
+                                        false, ctx->conv3d_direct_enabled, scale, true);
+            }
+
             if (cache_x != nullptr && lp2 > 0) {
                 x = ggml_concat(ctx->ggml_ctx, cache_x, x, 2);
                 lp2 -= (int)cache_x->ne[2];
