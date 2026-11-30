@@ -561,7 +561,8 @@ namespace sd {
         const bool can_segment  = session_.can_segment_graph() && !sd_backend_is_cpu(session_.backend_) &&
                                   cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
         // An empty workspace request is a lower bound on the full graph's memory demand.
-        bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params, DeviceMemoryCheck::Reclaimable);
+        bool segmented = can_segment && (task_.prefer_segmented ||
+                                          !fits(memory_requests({{session_.backend_, 0}}, 0), params, DeviceMemoryCheck::Reclaimable));
         ComputeWorkspace::Measurement full_measurement;
         if (!segmented) {
             full_measurement = measure(graph);

@@ -30,6 +30,9 @@ namespace sd {
         bool no_return = false;
         // The caller retries capacity failures with less work, so they are not logged as errors.
         bool capacity_failure_recoverable = false;
+        // Run the graph through its graph cuts even when the whole graph fits the budget:
+        // the peak compute buffer is then one segment's, not the whole graph's.
+        bool prefer_segmented = false;
         std::function<bool()> read_outputs;
     };
 

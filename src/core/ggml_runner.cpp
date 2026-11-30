@@ -371,6 +371,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
         task.no_return                    = no_return;
         task.read_outputs                 = read_outputs;
         task.capacity_failure_recoverable = capacity_failure_recoverable;
+        task.prefer_segmented             = prefer_segmented_compute_;
         auto result                       = execution_engine_->execute(execution_session_, task);
         last_compute_status_              = result.status;
         device_memory_error_              = std::move(result.device_memory_error);

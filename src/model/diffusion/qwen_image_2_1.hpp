@@ -599,7 +599,14 @@ namespace Qwen {
                     return graph;
                 };
                 if (prefix_only) {
-                    return take_or_empty(GGMLRunner::compute(build, n_threads, false));
+                    // The prefix pass persists K/V of all 32 layers: run monolithic, the compute buffer
+                    // holds every layer's copies at once (5.6 GB at f16 for 8.4k tokens, against 1.3 GB
+                    // per layer cut). SD_QWEN21_PREFIX_SEGMENTED=0 keeps the monolithic run.
+                    const char* seg              = std::getenv("SD_QWEN21_PREFIX_SEGMENTED");
+                    prefer_segmented_compute_    = !(seg && std::strcmp(seg, "0") == 0);
+                    auto out                     = take_or_empty(GGMLRunner::compute(build, n_threads, false));
+                    prefer_segmented_compute_    = false;
+                    return out;
                 }
                 return restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, false), x.dim());
             };

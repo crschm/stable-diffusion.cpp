@@ -186,6 +186,7 @@ protected:
     // The caller retries capacity failures with less work, so they are not logged as errors.
     bool capacity_failure_recoverable = false;
     bool requantize_to_i8             = false;
+    bool prefer_segmented_compute_    = false;  // ComputeTask::prefer_segmented for the next compute()
     float linear_scale                = 0.f;
     float conv_scale                  = 0.f;
     float attn_scale                  = 0.f;
