@@ -78,7 +78,7 @@ struct AsyncGenerationJob {
     int suspended_step  = 0;
     int suspended_total = 0;
     // the steps a resumed job took from its saved state instead of computing them
-    int resumed_steps = 0;
+    std::atomic<int> resumed_steps{0};
     int64_t created_at   = unix_timestamp_now_ms();
     int64_t started_at   = 0;
     int64_t completed_at = 0;

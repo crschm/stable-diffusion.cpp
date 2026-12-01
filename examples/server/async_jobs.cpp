@@ -393,7 +393,7 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
     result["cancel_requested"] = job.cancel_requested.load();
     result["pause_requested"]  = job.pause_requested.load();
     result["suspendable"]      = job.suspendable;
-    result["resumed_steps"]    = job.resumed_steps;
+    result["resumed_steps"]    = job.resumed_steps.load();
     result["created"]          = job.created_at;
     result["started"]          = job.started_at == 0 ? json(nullptr) : json(job.started_at);
     result["completed"]        = job.completed_at == 0 ? json(nullptr) : json(job.completed_at);
@@ -561,11 +561,12 @@ bool execute_img_gen_job(ServerRuntime& runtime,
         JobCancellationMonitor cancellation(runtime.sd_ctx, job);
         const bool generated = generate_server_images(runtime.sd_ctx, job.img_gen, results, error_message);
         if (journal)
-            job.resumed_steps = sd_sample_journal_replayed_steps(journal.get());
+            job.resumed_steps.store(sd_sample_journal_replayed_steps(journal.get()));
         if (!generated || job.cancel_requested.load()) {
             if (journal && sd_sample_journal_mismatch(journal.get()))
                 job.failure_code = "resume_state_invalid";
-            if (!generated && journal && job.suspend_requested.load() && !job.cancel_requested.load()) {
+            // a journal that did not match is no state to save: the job fails with resume_state_invalid instead
+            if (!generated && journal && job.suspend_requested.load() && !job.cancel_requested.load() && job.failure_code.empty()) {
                 job.suspended_state_b64 = make_resume_state(job, models, journal.get());
                 job.suspended_step      = sd_sample_journal_steps(journal.get());
                 std::lock_guard<std::mutex> progress_lock(job.progress_mutex);

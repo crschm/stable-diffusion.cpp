@@ -111,11 +111,12 @@ namespace sd::dgl {
                         error = "sample journal has a tensor of unreadable shape";
                         return false;
                     }
+                    // checked before the product, so it cannot wrap: a tensor never holds more values than the bytes left
+                    if (numel > ((size - in.at) >> 2) / uint64_t(dim)) {
+                        error = "sample journal has a tensor larger than its bytes";
+                        return false;
+                    }
                     numel *= uint64_t(dim);
-                }
-                if (numel > (size >> 2)) {
-                    error = "sample journal has a tensor larger than its bytes";
-                    return false;
                 }
                 std::vector<float> values(numel);
                 if (!in.bytes(values.data(), numel * sizeof(float))) {
