@@ -211,6 +211,10 @@ namespace sd::api {
         request.flags["raw_reference"]            = version == VERSION_SD1_PIX2PIX;
         request.flags["reference_image_guidance"] = reference_guidance && image_guidance;
         request.flags["hidream_o1"]               = version == VERSION_HIDREAM_O1;
+        // Image to image with a rectified flow model starts at sigma = strength, not at a share of the steps (image_helpers
+        // slice_sigmas_by_strength). Strength 1 keeps the whole plan and strength 0 its last step, as before.
+        const bool rectified_flow                 = prediction == FLOW_PRED || prediction == FLUX_FLOW_PRED || prediction == FLUX3_FLOW_PRED;
+        request.flags["strength_by_sigma"]        = request.image.init_image.data && rectified_flow && request.image.strength > 0.f && request.image.strength < 1.f;
         request.flags["control_image_guidance"]   = image_guidance && version == VERSION_FLUX_CONTROLS;
         if (version == VERSION_MOSS_IMAGE)
             request.fields["negative_predictor_options"] += ", skip_layers = [22]";

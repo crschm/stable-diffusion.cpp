@@ -505,6 +505,11 @@ if (SD_BUILD_SAMPLE_JOURNAL_CHECK)
     add_subdirectory(tools/sample-journal-check)
 endif()
 
+option(SD_BUILD_STRENGTH_SIGMA_CHECK "sd: build the check of the image to image start sigma per strength" OFF)
+if (SD_BUILD_STRENGTH_SIGMA_CHECK)
+    add_subdirectory(tools/strength-sigma-check)
+endif()
+
 option(SD_BUILD_PROMPT_ATTENTION_CHECK "sd: build the prompt attention parser check" OFF)
 if (SD_BUILD_PROMPT_ATTENTION_CHECK)
     add_subdirectory(tools/prompt-attention-check)

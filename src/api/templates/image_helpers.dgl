@@ -16,11 +16,25 @@ fn fit_canvas(input, width, height, mode) {
     return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = mode)
 }
 
+{% if flags.strength_by_sigma %}
+// Rectified flow (x = (1 - sigma) * image + sigma * noise): Strength is the noise share the pass starts from, so the
+// pass starts at sigma = strength whatever the plan's shift or length. The plan is kept from its last sigma at or above
+// the strength, and that step starts at the strength itself (Draw Things' Sampler.timestep(for:strength:), InvokeAI's
+// clip_timestep_schedule_fractional). A plan that starts below the strength starts at its own first sigma, as in Draw
+// Things. At least one step remains.
+fn slice_sigmas_by_strength(sigmas, strength) {
+    count = tensor::numel(sigmas)
+    above = tensor::count_nonzero(tensor::threshold(sigmas[1:count - 1], strength))
+    first = tensor::clamp(tensor::vector([strength]), 0, sigmas[above])
+    return tensor::replace_slice(sigmas[above:], first, axis = 0, start = 0)
+}
+{% else %}
 fn slice_sigmas_by_strength(sigmas, strength) {
     steps = tensor::numel(sigmas) - 1
     retained = math::min(math::floor(steps * strength) + 1, steps)
     return sigmas[steps - retained:]
 }
+{% endif %}
 
 {% if flags.layered %}
 fn decode_layer(index, args) {
