@@ -37,6 +37,10 @@ namespace sd::api {
         std::recursive_mutex mutex;
         bool executing = false;
         std::atomic<sd_cancel_mode_t> cancellation{SD_CANCEL_RESET};
+        // sd_pause_generation: the sampling holds at its next step boundary while set
+        std::atomic<bool> pause{false};
+        // sd_ctx_set_sample_journal: the journal the next generations record into or replay from (owned by the caller)
+        dgl::SampleJournal* journal       = nullptr;
         dgl::RunEvents* active_run        = nullptr;
         sd_prompt_image_cb_t prompt_image = nullptr;
         void* prompt_image_data           = nullptr;

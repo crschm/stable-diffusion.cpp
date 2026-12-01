@@ -11,6 +11,8 @@
 #include "core/progress.h"
 
 namespace sd::dgl {
+    class SampleJournal;
+
     struct RunCallbacks {
         sd_generation_progress_cb_t progress = nullptr;
         void* progress_data                  = nullptr;
@@ -32,6 +34,8 @@ namespace sd::dgl {
         };
 
         std::atomic<bool> cancelled_{false};
+        const std::atomic<bool>* pause_ = nullptr;
+        SampleJournal* journal_         = nullptr;
         RunCallbacks callbacks_;
         PreviewFrames denoised_;
         PreviewFrames noisy_;
@@ -57,6 +61,15 @@ namespace sd::dgl {
         void set_cancelled(bool cancelled) noexcept { cancelled_.store(cancelled, std::memory_order_relaxed); }
         bool cancelled() const noexcept { return cancelled_.load(std::memory_order_relaxed); }
         void check_cancelled() const;
+        // The pause flag of the caller (sd_pause_generation) and the journal of the request (sd_ctx_set_sample_journal).
+        void set_pause_source(const std::atomic<bool>* pause) noexcept { pause_ = pause; }
+        void set_journal(SampleJournal* journal) noexcept { journal_ = journal; }
+        SampleJournal* journal() const noexcept { return journal_; }
+        // While the pause flag is set, waits at a step boundary (after step `completed` of `total_steps`), reporting the
+        // stage "paused"; a cancellation still ends the run. Returns at once when no pause is set.
+        void hold_if_paused(int completed, int total_steps);
+        // The sampling went on at step `completed` without computing the steps before (a replayed journal).
+        void resume_sample(int completed, int total_steps);
         void report(const char* stage, const char* detail = "", int64_t completed = 0, int64_t total = 0, const char* unit = "") const;
         void report_frames(const char* stage, int completed, int total) const;
         void begin_execution();
@@ -71,6 +84,8 @@ namespace sd::dgl {
 
     private:
         void finish_progress_line();
+        // Console line and progress callback at step `completed`, without a step time.
+        void report_sampling_at(int completed, int total_steps);
     };
 
     class RunEventsScope {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <utility>
 
@@ -162,6 +163,8 @@ static json make_img_gen_features_json() {
         {"cache", true},
         {"cancel_queued", true},
         {"cancel_generating", true},
+        {"pause_generating", true},
+        {"suspend_generating", true},
         {"preview", true},
     };
 }
@@ -181,6 +184,7 @@ static json make_vid_gen_features_json(bool high_noise) {
         {"cache", true},
         {"cancel_queued", true},
         {"cancel_generating", true},
+        {"pause_generating", true},
         {"preview", true},
     };
 }
@@ -505,6 +509,32 @@ static void submit_generation_job(ServerRuntime& runtime, const httplib::Request
 
         auto job                      = std::make_shared<AsyncGenerationJob>();
         job->kind                     = mode == VID_GEN ? AsyncJobKind::VidGen : AsyncJobKind::ImgGen;
+        // suspend and resume (api.md "Pause and resume"): not part of the request's identity
+        if (auto state = body.find("resume_state"); state != body.end()) {
+            if (!state->is_string()) {
+                res.status = 400;
+                res.set_content(R"({"error":"resume_state must be a string"})", "application/json");
+                return;
+            }
+            job->resume_state_b64 = state->get<std::string>();
+            body.erase(state);
+        }
+        if (auto flag = body.find("suspendable"); flag != body.end()) {
+            if (!flag->is_boolean()) {
+                res.status = 400;
+                res.set_content(R"({"error":"suspendable must be a boolean"})", "application/json");
+                return;
+            }
+            job->suspendable = flag->get<bool>();
+            body.erase(flag);
+        }
+        if (mode != IMG_GEN && (job->suspendable || !job->resume_state_b64.empty())) {
+            res.status = 400;
+            res.set_content(R"({"error":"suspendable and resume_state are img_gen only"})", "application/json");
+            return;
+        }
+        job->suspendable  = job->suspendable || !job->resume_state_b64.empty();
+        job->request_hash = fnv1a_hex(body.dump());
         ServerRuntime request_runtime = runtime;
         std::shared_lock<std::shared_mutex> model_lock(runtime.models->model_mutex, std::defer_lock);
         if (auto model = body.find("model"); model != body.end()) {
@@ -648,5 +678,63 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
 
         res.status = 200;
         res.set_content(make_async_job_json(manager, job).dump(), "application/json");
+    });
+
+    // Pause, resume and suspend a job (api.md "Pause and resume"). `action` changes the job under the manager's lock and
+    // returns an error text for a 409, empty when it applied.
+    auto job_action = [runtime](const httplib::Request& req, httplib::Response& res,
+                                const std::function<std::string(AsyncGenerationJob&)>& action) {
+        res.set_header("Cache-Control", "no-store");
+        AsyncJobManager& manager = *runtime->async_job_manager;
+        std::lock_guard<std::mutex> lock(manager.mutex);
+        purge_expired_jobs(manager);
+        std::string job_id = req.matches[1];
+        auto it            = manager.jobs.find(job_id);
+        if (it == manager.jobs.end()) {
+            const bool expired = manager.expired_jobs.find(job_id) != manager.expired_jobs.end();
+            res.status         = expired ? 410 : 404;
+            res.set_content(expired ? R"({"error":"job expired"})" : R"({"error":"job not found"})", "application/json");
+            return;
+        }
+        auto& job = *it->second;
+        if (const auto refused = action(job); !refused.empty()) {
+            res.status = 409;
+            res.set_content(json({{"error", refused}}).dump(), "application/json");
+            return;
+        }
+        res.status = 200;
+        res.set_content(make_async_job_json(manager, job).dump(), "application/json");
+    };
+    auto active = [](const AsyncGenerationJob& job) {
+        return job.status == AsyncJobStatus::Queued || job.status == AsyncJobStatus::Generating;
+    };
+
+    routes.post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/pause)", [job_action, active](const httplib::Request& req, httplib::Response& res) {
+        job_action(req, res, [&](AsyncGenerationJob& job) -> std::string {
+            if (!active(job) || job.kind == AsyncJobKind::Dgl)
+                return "only a queued or generating img_gen or vid_gen job can pause";
+            job.pause_requested.store(true);
+            return "";
+        });
+    });
+
+    routes.post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/resume)", [job_action, active](const httplib::Request& req, httplib::Response& res) {
+        job_action(req, res, [&](AsyncGenerationJob& job) -> std::string {
+            if (!active(job))
+                return "only a queued or generating job can resume";
+            job.pause_requested.store(false);
+            return "";
+        });
+    });
+
+    routes.post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/suspend)", [job_action](const httplib::Request& req, httplib::Response& res) {
+        job_action(req, res, [&](AsyncGenerationJob& job) -> std::string {
+            if (job.status != AsyncJobStatus::Generating)
+                return "only a generating job can suspend";
+            if (!job.suspendable)
+                return "the job was not submitted with suspendable: true";
+            job.suspend_requested.store(true);
+            return "";
+        });
     });
 }

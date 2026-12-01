@@ -55,6 +55,11 @@ namespace sd::dgl {
             SamplingStep step(float sigma, const models::DiffusionPredictionStep& prediction);
             void before_prediction(const SamplingStep& step, const Tensor<float>& x);
             void after_prediction(const SamplingStep& step, const Tensor<float>& x, const sd::guidance::GuiderOutput& prediction);
+            // An evaluation handed back from a journal instead of computed: it counts as done, without callbacks.
+            void replayed(const SamplingStep& step);
+            // The last replayed evaluation: progress goes on from the step it completed.
+            void resumed();
+            int completed() const { return completed_; }
             void end(const Tensor<float>& output);
         };
     }

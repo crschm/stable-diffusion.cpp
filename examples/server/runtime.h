@@ -139,6 +139,10 @@ struct VidGenJobRequest {
 
 std::string base64_encode(const std::vector<uint8_t>& bytes);
 std::string base64_encode(const void* bytes, size_t size);
+// False for text that is not standard base64 (padding optional).
+bool base64_decode(const std::string& text, std::vector<uint8_t>& bytes);
+// FNV-1a (64 bit) of `text` as 16 hex digits: a stable identity, not a secure hash.
+std::string fnv1a_hex(const std::string& text);
 std::string normalize_output_format(std::string output_format);
 std::vector<std::string> supported_img_output_formats(bool allow_webp = true);
 std::vector<std::string> supported_vid_output_formats();

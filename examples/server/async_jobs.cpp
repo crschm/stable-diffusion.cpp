@@ -23,28 +23,40 @@ class JobCancellationMonitor {
     std::mutex mutex_;
     std::condition_variable cv_;
     bool done_ = false;
+    std::function<void(bool)> pause_;
+    bool paused_ = false;
     std::thread thread_;
 
 public:
     // The caller holds sd_ctx_mutex until this monitor has joined, keeping the
     // context alive and preventing cancellation from reaching another request.
+    // `pause` (optional) passes the job's pause request on whenever it changes; a suspend ends the generation like a cancel
+    // (the job keeps its sample journal).
     template <typename Cancel>
-    JobCancellationMonitor(const AsyncGenerationJob& job, Cancel cancel)
-        : thread_([this, &job, cancel = std::move(cancel)]() {
+    JobCancellationMonitor(const AsyncGenerationJob& job, Cancel cancel, std::function<void(bool)> pause = nullptr)
+        : pause_(std::move(pause)),
+          thread_([this, &job, cancel = std::move(cancel)]() {
               std::unique_lock<std::mutex> lock(mutex_);
               while (!done_) {
-                  if (job.cancel_requested.load()) {
+                  if (job.cancel_requested.load() || job.suspend_requested.load()) {
                       cancel();
+                  }
+                  const bool paused = job.pause_requested.load();
+                  if (pause_ && paused != paused_) {
+                      pause_(paused);
+                      paused_ = paused;
                   }
                   cv_.wait_for(lock, std::chrono::milliseconds(10), [this]() { return done_; });
               }
           }) {}
 
     JobCancellationMonitor(sd_ctx_t* ctx, const AsyncGenerationJob& job)
-        : JobCancellationMonitor(job, [ctx]() {
-              // Each generation pass resets the library flag, including ADetailer.
-              sd_cancel_generation(ctx, SD_CANCEL_ALL);
-          }) {}
+        : JobCancellationMonitor(
+              job, [ctx]() {
+                  // Each generation pass resets the library flag, including ADetailer.
+                  sd_cancel_generation(ctx, SD_CANCEL_ALL);
+              },
+              [ctx](bool paused) { sd_pause_generation(ctx, paused); }) {}
 
     ~JobCancellationMonitor() {
         {
@@ -53,8 +65,91 @@ public:
         }
         cv_.notify_one();
         thread_.join();
+        // the library's pause flag outlives a generation: the next job starts unpaused
+        if (pause_ && paused_)
+            pause_(false);
     }
 };
+
+// Attaches a job's sample journal to the context for the generation and takes it away after.
+class SampleJournalGuard {
+    sd_ctx_t* ctx_;
+
+public:
+    SampleJournalGuard(sd_ctx_t* ctx, sd_sample_journal_t* journal)
+        : ctx_(ctx) { sd_ctx_set_sample_journal(ctx_, journal); }
+    ~SampleJournalGuard() { sd_ctx_set_sample_journal(ctx_, nullptr); }
+    SampleJournalGuard(const SampleJournalGuard&)            = delete;
+    SampleJournalGuard& operator=(const SampleJournalGuard&) = delete;
+};
+
+using SampleJournalPtr = std::unique_ptr<sd_sample_journal_t, decltype(&sd_sample_journal_free)>;
+
+// A saved state: a JSON header (format, the program's build, the request's identity, the model files, the step) and the
+// sample journal, as `<u32 little-endian header length><header><journal>`.
+static constexpr int k_resume_state_format = 1;
+
+static std::string resume_identity_build() {
+    return std::string(sd_version()) + " " + sd_commit();
+}
+
+static std::string make_resume_state(const AsyncGenerationJob& job, const std::string& models, sd_sample_journal_t* journal) {
+    const void* data = nullptr;
+    const size_t size = sd_sample_journal_save(journal, &data);
+    const json header = {{"format", k_resume_state_format},
+                         {"build", resume_identity_build()},
+                         {"request", job.request_hash},
+                         {"models", fnv1a_hex(models)},
+                         {"steps", sd_sample_journal_steps(journal)}};
+    const std::string text = header.dump();
+    std::vector<uint8_t> bytes(4);
+    const auto length = static_cast<uint32_t>(text.size());
+    for (int i = 0; i < 4; ++i)
+        bytes[i] = static_cast<uint8_t>(length >> (8 * i));
+    bytes.insert(bytes.end(), text.begin(), text.end());
+    const auto* begin = static_cast<const uint8_t*>(data);
+    bytes.insert(bytes.end(), begin, begin + size);
+    return base64_encode(bytes);
+}
+
+// Loads `job.resume_state_b64` into `journal` when it belongs to this program, request and model; else false with `why`.
+static bool load_resume_state(const AsyncGenerationJob& job, const std::string& models, sd_sample_journal_t* journal, std::string& why) {
+    std::vector<uint8_t> bytes;
+    if (!base64_decode(job.resume_state_b64, bytes) || bytes.size() < 4) {
+        why = "not base64 of a saved state";
+        return false;
+    }
+    uint32_t length = 0;
+    for (int i = 0; i < 4; ++i)
+        length |= uint32_t(bytes[i]) << (8 * i);
+    if (length > bytes.size() - 4) {
+        why = "the header is cut off";
+        return false;
+    }
+    const json header = json::parse(bytes.begin() + 4, bytes.begin() + 4 + length, nullptr, false);
+    if (!header.is_object() || header.value("format", 0) != k_resume_state_format) {
+        why = "unknown format";
+        return false;
+    }
+    if (header.value("build", std::string()) != resume_identity_build()) {
+        why = "saved by another build of the server";
+        return false;
+    }
+    if (header.value("request", std::string()) != job.request_hash) {
+        why = "saved for another request";
+        return false;
+    }
+    if (header.value("models", std::string()) != fnv1a_hex(models)) {
+        why = "saved with other model files";
+        return false;
+    }
+    const auto* journal_bytes = bytes.data() + 4 + length;
+    if (!sd_sample_journal_load(journal, journal_bytes, bytes.size() - 4 - length)) {
+        why = sd_get_last_error();
+        return false;
+    }
+    return true;
+}
 
 static void update_job_preview(AsyncGenerationJob& job, const sd_generation_progress_t& progress, const sd_sampling_progress_t& sampling) {
     if (sampling.denoised.frame_count == 0)
@@ -207,6 +302,8 @@ const char* async_job_status_name(AsyncJobStatus status) {
             return "failed";
         case AsyncJobStatus::Cancelled:
             return "cancelled";
+        case AsyncJobStatus::Suspended:
+            return "suspended";
         default:
             return "failed";
     }
@@ -294,6 +391,9 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
     result["kind"]             = async_job_kind_name(job.kind);
     result["status"]           = async_job_status_name(job.status);
     result["cancel_requested"] = job.cancel_requested.load();
+    result["pause_requested"]  = job.pause_requested.load();
+    result["suspendable"]      = job.suspendable;
+    result["resumed_steps"]    = job.resumed_steps;
     result["created"]          = job.created_at;
     result["started"]          = job.started_at == 0 ? json(nullptr) : json(job.started_at);
     result["completed"]        = job.completed_at == 0 ? json(nullptr) : json(job.completed_at);
@@ -357,6 +457,13 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
                 {"images", images},
             };
         }
+        result["error"] = nullptr;
+    } else if (job.status == AsyncJobStatus::Suspended) {
+        result["result"] = {
+            {"resume_state", job.suspended_state_b64},
+            {"step", job.suspended_step},
+            {"total", job.suspended_total},
+        };
         result["error"] = nullptr;
     } else if (job.status == AsyncJobStatus::Failed ||
                job.status == AsyncJobStatus::Cancelled) {
@@ -432,8 +539,40 @@ bool execute_img_gen_job(ServerRuntime& runtime,
             error_message = sd_get_last_error();
             return false;
         }
+        // a suspendable job records its sample journal; a resumed one replays its saved state first
+        SampleJournalPtr journal(nullptr, sd_sample_journal_free);
+        std::string models;
+        if (job.suspendable || !job.resume_state_b64.empty()) {
+            models = current_model_fingerprint(runtime);
+            journal.reset(sd_sample_journal_new());
+            if (!journal) {
+                error_message = "cannot allocate the sample journal";
+                return false;
+            }
+            std::string why;
+            if (!job.resume_state_b64.empty() && !load_resume_state(job, models, journal.get(), why)) {
+                LOG_INFO("job %s: resume state not usable (%s)", job.id.c_str(), why.c_str());
+                job.failure_code = "resume_state_invalid";
+                error_message    = "resume state not usable: " + why;
+                return false;
+            }
+        }
+        SampleJournalGuard attached(runtime.sd_ctx, journal.get());
         JobCancellationMonitor cancellation(runtime.sd_ctx, job);
-        if (!generate_server_images(runtime.sd_ctx, job.img_gen, results, error_message) || job.cancel_requested.load()) {
+        const bool generated = generate_server_images(runtime.sd_ctx, job.img_gen, results, error_message);
+        if (journal)
+            job.resumed_steps = sd_sample_journal_replayed_steps(journal.get());
+        if (!generated || job.cancel_requested.load()) {
+            if (journal && sd_sample_journal_mismatch(journal.get()))
+                job.failure_code = "resume_state_invalid";
+            if (!generated && journal && job.suspend_requested.load() && !job.cancel_requested.load()) {
+                job.suspended_state_b64 = make_resume_state(job, models, journal.get());
+                job.suspended_step      = sd_sample_journal_steps(journal.get());
+                std::lock_guard<std::mutex> progress_lock(job.progress_mutex);
+                job.suspended_total = static_cast<int>(job.progress.total);
+                LOG_INFO("job %s suspended after step %d of %d (%zu bytes of state)", job.id.c_str(), job.suspended_step,
+                         job.suspended_total, job.suspended_state_b64.size());
+            }
             return false;
         }
     }
@@ -994,6 +1133,10 @@ void async_job_worker(ServerRuntime& runtime) {
                 job->status        = AsyncJobStatus::Cancelled;
                 job->error_code    = "cancelled";
                 job->error_message = "job cancelled by client";
+            } else if (!ok && job->suspend_requested.load() && !job->suspended_state_b64.empty()) {
+                job->status = AsyncJobStatus::Suspended;
+                job->error_code.clear();
+                job->error_message.clear();
             } else if (ok) {
                 job->status                 = AsyncJobStatus::Completed;
                 job->result_images_b64      = std::move(output_images);
@@ -1007,7 +1150,7 @@ void async_job_worker(ServerRuntime& runtime) {
                 job->error_message.clear();
             } else {
                 job->status        = AsyncJobStatus::Failed;
-                job->error_code    = error_code;
+                job->error_code    = job->failure_code.empty() ? error_code : job->failure_code;
                 job->error_message = error_message.empty() ? "unknown generation error" : error_message;
                 job->result_images_b64.clear();
                 job->result_generation_info = nullptr;

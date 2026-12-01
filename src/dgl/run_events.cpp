@@ -1,5 +1,7 @@
 #include "run_events.h"
 
+#include <chrono>
+#include <thread>
 #include <utility>
 
 #include "core/util.h"
@@ -103,6 +105,38 @@ namespace sd::dgl {
         emit({"sampling", "", "steps", completed, total_steps, &sampling});
         check_cancelled();
         last_progress_us_ = ggml_time_us();
+    }
+
+    void RunEvents::report_sampling_at(int completed, int total_steps) {
+        render_step(completed, total_steps, 0.f, &sampling_line_);
+        const sd_sampling_progress_t sampling{sample_pass_, 0.f, {}, {}};
+        emit({"sampling", "", "steps", completed, total_steps, &sampling});
+    }
+
+    void RunEvents::hold_if_paused(int completed, int total_steps) {
+        if (!pause_ || !pause_->load(std::memory_order_relaxed))
+            return;
+        check_cancelled();
+        finish_progress_line();
+        LOG_INFO("generation paused after step %d of %d", completed, total_steps);
+        report("paused", "", completed, total_steps, "steps");
+        const auto start = ggml_time_ms();
+        while (pause_->load(std::memory_order_relaxed)) {
+            check_cancelled();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check_cancelled();
+        LOG_INFO("generation resumed at step %d of %d after %.1fs", completed + 1, total_steps, (ggml_time_ms() - start) / 1000.0);
+        // the pause is no step time
+        report_sampling_at(completed, total_steps);
+        last_progress_us_ = ggml_time_us();
+    }
+
+    void RunEvents::resume_sample(int completed, int total_steps) {
+        finish_progress_line();
+        report_sampling_at(completed, total_steps);
+        last_progress_us_ = ggml_time_us();
+        check_cancelled();
     }
 
     void RunEvents::finish_progress_line() {

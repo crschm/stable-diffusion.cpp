@@ -248,6 +248,30 @@ enum sd_cancel_mode_t {
 
 SD_API void sd_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode);
 
+// Thread-safe. While `paused` is true, the generation holds at its next sampling step boundary (after the step in
+// progress, or before the first step); it reports the stage "paused" through the progress callback and goes on at the
+// next step when `paused` turns false. sd_cancel_generation still ends a held generation. The flag stays until changed.
+SD_API void sd_pause_generation(sd_ctx_t* sd_ctx, bool paused);
+
+// Sample journal: the model's predictions of a request, so a later request with the same inputs goes on after the last
+// recorded step (pause across a restart of the process). Attach one with sd_ctx_set_sample_journal before a generation:
+// the generation records each prediction; a journal loaded from saved bytes is replayed first (the steps it holds are not
+// computed again). A replay that does not match the request fails the generation and sets sd_sample_journal_mismatch.
+// The journal belongs to the caller; not thread-safe while a generation uses it.
+typedef struct sd_sample_journal_t sd_sample_journal_t;
+SD_API sd_sample_journal_t* sd_sample_journal_new(void);
+SD_API void sd_sample_journal_free(sd_sample_journal_t* journal);
+// False (with sd_get_last_error) for bytes that sd_sample_journal_save did not write.
+SD_API bool sd_sample_journal_load(sd_sample_journal_t* journal, const void* data, size_t size);
+// The journal as bytes; `*data` stays valid until the next save or free.
+SD_API size_t sd_sample_journal_save(sd_sample_journal_t* journal, const void** data);
+// Completed sampling steps the journal holds, and of those the ones a generation replayed so far.
+SD_API int sd_sample_journal_steps(const sd_sample_journal_t* journal);
+SD_API int sd_sample_journal_replayed_steps(const sd_sample_journal_t* journal);
+SD_API bool sd_sample_journal_mismatch(const sd_sample_journal_t* journal);
+// NULL detaches the journal.
+SD_API void sd_ctx_set_sample_journal(sd_ctx_t* sd_ctx, sd_sample_journal_t* journal);
+
 // Results
 
 typedef enum {

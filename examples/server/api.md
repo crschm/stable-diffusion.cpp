@@ -64,6 +64,9 @@ Current endpoints include:
 - `POST /sdcpp/v1/img_gen`
 - `GET /sdcpp/v1/jobs/{id}`
 - `POST /sdcpp/v1/jobs/{id}/cancel`
+- `POST /sdcpp/v1/jobs/{id}/pause`
+- `POST /sdcpp/v1/jobs/{id}/resume`
+- `POST /sdcpp/v1/jobs/{id}/suspend`
 - `POST /sdcpp/v1/vid_gen`
 
 ## Model management
@@ -742,6 +745,7 @@ Job states:
 - `completed`
 - `failed`
 - `cancelled`
+- `suspended` (see "Pause and resume")
 
 Common job shape:
 
@@ -1091,6 +1095,39 @@ Typical status codes:
 - `404 Not Found`
 - `409 Conflict`
 - `410 Gone`
+
+#### Pause and resume
+
+`POST /sdcpp/v1/jobs/{id}/pause` asks a queued or generating `img_gen` or
+`vid_gen` job to hold at its next sampling step boundary: after the step in
+progress, or before the first step when sampling has not begun. The model stays
+loaded. While held, `progress.stage` is `paused` with `completed` and `total`
+of the step it holds at; `status` stays `generating`. `POST
+/sdcpp/v1/jobs/{id}/resume` lets it go on at the next step. Cancel works on a
+held job. Both answer with the job (`pause_requested` shows the request) or
+`409 Conflict` for a job that has ended. Features: `pause_generating`.
+
+`POST /sdcpp/v1/jobs/{id}/suspend` ends a generating `img_gen` job that was
+submitted with `"suspendable": true` and returns its state, so the generation
+can go on after a restart of the server. The job ends with `status:
+suspended` and
+
+```json
+"result": {"resume_state": "<base64>", "step": 3, "total": 8}
+```
+
+where `step` is the last completed step. Submit the same request again with
+`"resume_state": "<base64>"` to go on: the server replays the saved steps
+without computing them (the samplers rebuild their history and noise position
+from them) and computes from `step + 1`; the job reports `resumed_steps`. The
+state holds the model's predictions of the completed steps (about one latent per
+step and model evaluation) and is valid only for the same server build, the
+same request (every field but `resume_state` and `suspendable`) and the same
+model files; any other state fails the job with `error.code`
+`resume_state_invalid`, and the client submits again without it. A step cache
+(`cache`) or adaptive projected guidance starts its own state anew after a
+resume. `409 Conflict` for a job that is not generating or not suspendable.
+Features: `suspend_generating`.
 
 ### Request Body
 

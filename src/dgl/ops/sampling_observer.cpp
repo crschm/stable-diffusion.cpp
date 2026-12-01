@@ -11,6 +11,8 @@ namespace sd::dgl::ops {
         if (observer)
             session_ = observer->start(run_);
         run_.events.check_cancelled();
+        // a pause asked before the sampling holds before its first step
+        run_.events.hold_if_paused(0, run_.total_steps);
     }
 
     SamplingStep SamplingObservation::step(float sigma, const models::DiffusionPredictionStep& prediction) {
@@ -34,8 +36,20 @@ namespace sd::dgl::ops {
             if (session_)
                 session_->step_completed(step);
             run_.events.sample_step(completed_, run_.total_steps);
+            // a pause holds after the step in progress; after the last step the image finishes
+            if (completed_ < run_.total_steps)
+                run_.events.hold_if_paused(completed_, run_.total_steps);
         }
         run_.events.check_cancelled();
+    }
+
+    void SamplingObservation::replayed(const SamplingStep& step) {
+        if (step.completes_step)
+            completed_ = step.index;
+    }
+
+    void SamplingObservation::resumed() {
+        run_.events.resume_sample(completed_, run_.total_steps);
     }
 
     void SamplingObservation::end(const Tensor<float>& output) {

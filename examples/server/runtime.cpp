@@ -7,6 +7,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
@@ -120,6 +121,41 @@ std::string base64_encode(const void* data, size_t size) {
         ret.push_back('=');
     }
     return ret;
+}
+
+bool base64_decode(const std::string& text, std::vector<uint8_t>& bytes) {
+    bytes.clear();
+    bytes.reserve(text.size() / 4 * 3);
+    uint32_t val = 0;
+    int valb     = -8;
+    size_t end   = text.size();
+    while (end > 0 && text[end - 1] == '=')
+        --end;
+    if (text.size() - end > 2)
+        return false;
+    for (size_t i = 0; i < end; ++i) {
+        const auto at = k_base64_chars.find(text[i]);
+        if (at == std::string::npos)
+            return false;
+        val = (val << 6) + static_cast<uint32_t>(at);
+        valb += 6;
+        if (valb >= 0) {
+            bytes.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return true;
+}
+
+std::string fnv1a_hex(const std::string& text) {
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (unsigned char c : text) {
+        hash ^= c;
+        hash *= 0x100000001b3ULL;
+    }
+    char out[17];
+    std::snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(hash));
+    return out;
 }
 
 std::string normalize_output_format(std::string output_format) {

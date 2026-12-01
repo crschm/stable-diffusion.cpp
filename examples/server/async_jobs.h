@@ -28,6 +28,8 @@ enum class AsyncJobStatus {
     Completed,
     Failed,
     Cancelled,
+    // ended by POST /jobs/{id}/suspend with its state saved (`result.resume_state`); a new job with that state goes on
+    Suspended,
 };
 
 const char* async_job_kind_name(AsyncJobKind kind);
@@ -59,6 +61,24 @@ struct AsyncGenerationJob {
     AsyncJobKind kind     = AsyncJobKind::ImgGen;
     AsyncJobStatus status = AsyncJobStatus::Queued;
     std::atomic<bool> cancel_requested{false};
+    // POST /jobs/{id}/pause and /resume: the generation holds at its next step boundary while set
+    std::atomic<bool> pause_requested{false};
+    // POST /jobs/{id}/suspend: the generation ends and its state goes into the result
+    std::atomic<bool> suspend_requested{false};
+    // `suspendable` of the request: the generation records its sample journal, so it can be suspended
+    bool suspendable = false;
+    // `resume_state` of the request (base64 as sent): the saved state of a suspended job with the same request
+    std::string resume_state_b64;
+    // the identity of the request a saved state must match (FNV-1a of its JSON without resume_state and suspendable)
+    std::string request_hash;
+    // a failed job's error code when it is not generation_failed (resume_state_invalid)
+    std::string failure_code;
+    // a suspended job's state (base64) and the step it holds
+    std::string suspended_state_b64;
+    int suspended_step  = 0;
+    int suspended_total = 0;
+    // the steps a resumed job took from its saved state instead of computing them
+    int resumed_steps = 0;
     int64_t created_at   = unix_timestamp_now_ms();
     int64_t started_at   = 0;
     int64_t completed_at = 0;

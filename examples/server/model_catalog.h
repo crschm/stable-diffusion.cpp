@@ -73,5 +73,8 @@ ServerModelSelection resolve_model_selection(ServerRuntime& runtime, const json&
 // The caller holds the generation mutex across the switch and generation.
 bool set_current_model(ServerRuntime& runtime, ServerModelSelection&& selection, SDMode mode, std::string& error_message);
 void add_startup_model_sources(ServerFileAccess& policy, const SDContextParams& config);
+// The current model's files (every model slot: path, size, modification time) as one line per file: a saved generation
+// state holds it, so a state of other weights is never resumed. The caller holds the generation mutex.
+std::string current_model_fingerprint(const ServerRuntime& runtime);
 
 #endif

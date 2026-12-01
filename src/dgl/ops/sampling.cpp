@@ -8,6 +8,7 @@
 #include "dgl/ops/predictor.h"
 #include "dgl/ops/sampling_observer.h"
 #include "dgl/run_events.h"
+#include "dgl/sample_journal.h"
 #include "runtime/denoiser.hpp"
 
 namespace sd::dgl::ops {
@@ -65,6 +66,12 @@ namespace sd::dgl::ops {
         const auto& base         = options.denoise_mask ? *options.base : empty;
         const bool terminal_zero = sigmas.back() == 0.f;
         SamplingObservation observation({model, events, static_cast<int>(sigmas.size() - 1), terminal_zero, parameterization}, options.observer);
+        // a request with a journal records each prediction; a loaded journal hands its predictions back first, so the
+        // sampler reaches the recorded step without the model (sample_journal.h)
+        auto* journal    = events.journal();
+        const int pass   = events.sample_pass();
+        int computed     = 0;
+        int replayed     = 0;
         const auto evaluate = [&](const Tensor<float>& x, float sigma, int index) {
             events.check_cancelled();
             models::DiffusionPredictionStep step{base.empty() ? x : base, mask};
@@ -82,9 +89,22 @@ namespace sd::dgl::ops {
                 solver.prepare_step(step);
 
             const auto observed_step = observation.step(sigma, step);
+            if (journal && journal->replaying()) {
+                auto prediction = journal->replay(pass, index, sigma, x, observed_step.completes_step);
+                observation.replayed(observed_step);
+                replayed += observed_step.completes_step ? 1 : 0;
+                if (!journal->replaying()) {
+                    LOG_INFO("sampling resumed after step %d of %zu from the saved state", observation.completed(), sigmas.size() - 1);
+                    observation.resumed();
+                }
+                return prediction;
+            }
             observation.before_prediction(observed_step, x);
             auto prediction = prediction_run.evaluate(x, sigma, step);
             step.blend_mask(prediction.pred);
+            if (journal)
+                journal->record(pass, index, sigma, x, observed_step.completes_step, prediction);
+            computed += observed_step.completes_step ? 1 : 0;
             observation.after_prediction(observed_step, x, prediction);
             return prediction;
         };
@@ -95,6 +115,8 @@ namespace sd::dgl::ops {
         if (options.finish.value_or(false) && !terminal_zero)
             output = parameterization.finish(sigmas.back(), output);
         observation.end(output);
+        if (journal)
+            LOG_INFO("sampling steps: %d computed, %d replayed", computed, replayed);
         return output;
     }
 

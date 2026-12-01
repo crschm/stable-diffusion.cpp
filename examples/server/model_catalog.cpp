@@ -865,3 +865,21 @@ bool set_current_model(ServerRuntime& runtime, ServerModelSelection&& selection,
     ++models.revision;
     return true;
 }
+
+std::string current_model_fingerprint(const ServerRuntime& runtime) {
+    std::ostringstream out;
+    for (const auto& slot : k_model_slots) {
+        const auto& source = runtime.ctx_params->*slot.field;
+        if (source.empty())
+            continue;
+        std::error_code error;
+        const auto path = fs::u8path(source);
+        const auto size = fs::file_size(path, error);
+        out << slot.id << '=' << source << '|' << (error ? 0 : size);
+        error.clear();
+        const auto changed = fs::last_write_time(path, error);
+        const auto ticks = error ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(changed.time_since_epoch()).count();
+        out << '|' << static_cast<long long>(ticks) << '\n';
+    }
+    return out.str();
+}

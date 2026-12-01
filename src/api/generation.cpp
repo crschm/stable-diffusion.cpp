@@ -209,6 +209,8 @@ namespace sd::api {
             context.active_run           = &events_;
             context.execution.active_run = &events_;
             events_.set_cancelled(context.cancellation.load() == SD_CANCEL_ALL);
+            events_.set_pause_source(&context.pause);
+            events_.set_journal(context.journal);
         }
         dgl::RunEventsScope scope(events_);
         dgl::RunState state{context.execution, events_};

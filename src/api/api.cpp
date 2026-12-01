@@ -13,6 +13,10 @@
 #include "core/option_types.h"
 #include "core/util.h"
 #include "model/vae/geometry.hpp"
+#include "dgl/sample_journal.h"
+
+#include <new>
+#include <vector>
 
 static thread_local char last_error[512] = {};
 
@@ -151,6 +155,66 @@ void sd_cancel_generation(sd_ctx_t* context, enum sd_cancel_mode_t mode) {
     engine.cancellation.store(mode);
     if (engine.active_run && mode != SD_CANCEL_NEW_LATENTS)
         engine.active_run->set_cancelled(mode == SD_CANCEL_ALL);
+}
+
+void sd_pause_generation(sd_ctx_t* context, bool paused) {
+    if (!context || !context->engine)
+        return;
+    context->engine->pause.store(paused);
+}
+
+struct sd_sample_journal_t {
+    sd::dgl::SampleJournal journal;
+    std::vector<uint8_t> saved;
+};
+
+sd_sample_journal_t* sd_sample_journal_new(void) {
+    return new (std::nothrow) sd_sample_journal_t();
+}
+
+void sd_sample_journal_free(sd_sample_journal_t* journal) {
+    delete journal;
+}
+
+bool sd_sample_journal_load(sd_sample_journal_t* journal, const void* data, size_t size) {
+    if (!journal || (!data && size)) {
+        sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "journal and data are required");
+        return false;
+    }
+    std::string why;
+    if (!journal->journal.load(static_cast<const uint8_t*>(data), size, why)) {
+        sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, why.c_str());
+        return false;
+    }
+    sd::api::clear_error();
+    return true;
+}
+
+size_t sd_sample_journal_save(sd_sample_journal_t* journal, const void** data) {
+    if (!journal || !data)
+        return 0;
+    journal->saved = journal->journal.save();
+    *data          = journal->saved.data();
+    return journal->saved.size();
+}
+
+int sd_sample_journal_steps(const sd_sample_journal_t* journal) {
+    return journal ? journal->journal.steps() : 0;
+}
+
+int sd_sample_journal_replayed_steps(const sd_sample_journal_t* journal) {
+    return journal ? journal->journal.replayed_steps() : 0;
+}
+
+bool sd_sample_journal_mismatch(const sd_sample_journal_t* journal) {
+    return journal && journal->journal.mismatch();
+}
+
+void sd_ctx_set_sample_journal(sd_ctx_t* context, sd_sample_journal_t* journal) {
+    if (!context || !context->engine)
+        return;
+    std::lock_guard<std::recursive_mutex> lock(context->engine->mutex);
+    context->engine->journal = journal ? &journal->journal : nullptr;
 }
 
 static const ModelDefinition* context_definition(const sd_ctx_t* context) {
