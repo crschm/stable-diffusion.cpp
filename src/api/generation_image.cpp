@@ -40,11 +40,15 @@ namespace sd::api {
                 width  = target_width;
                 height = target_height;
             } else {
-                const int pixels = version == VERSION_QWEN_IMAGE_2_1 ? target_width * target_height : 1024 * 1024;
+                const int pixels = 1024 * 1024;
                 if (version == VERSION_FIBO2) {
                     std::tie(width, height) = sd::select_image_size_bucket(width, height, pixels, factor, target_width, target_height);
                 } else {
-                    const double w = std::sqrt(double(std::min(pixels, target_width * target_height)) * width / height);
+                    // Qwen Image 2.1 encodes every reference at about 1 MP whatever the output size, as its reference
+                    // pipeline does (diffusers QwenImage21Pipeline: calculate_dimensions(output_resolution^2, ratio) with
+                    // output_resolution 1024, independent of height and width)
+                    const int area = version == VERSION_QWEN_IMAGE_2_1 ? pixels : std::min(pixels, target_width * target_height);
+                    const double w = std::sqrt(double(area) * width / height);
                     height         = std::max(factor, int(std::round(w * height / width / factor)) * factor);
                     width          = std::max(factor, int(std::round(w / factor)) * factor);
                 }
