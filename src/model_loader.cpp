@@ -997,15 +997,15 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
 // Alignment a tensor's file offset needs to be read in place from the mapping.
 // A CPU buffer reads the element type, so its size is enough (4 for block types).
 // A GPU device buffer over the mapping (Metal) is read by kernels that load F16 and BF16
-// weights as half4/half4x4 and bfloat4/bfloat4x4 and F32 weights as float4/float4x4, which
-// Metal wants aligned to 8 and 16 bytes (Metal Shading Language specification 4.1,
-// tables 2.3 and 2.5).
+// weights as half4/half4x4 and bfloat4/bfloat4x4, which Metal wants aligned to 8 bytes
+// (Metal Shading Language specification 4.1, tables 2.3 and 2.5).
+// F32 keeps its element size, although the same tables give 16 for float4: the per-row scales
+// of INT8 ConvRot files start at 8 mod 16 and are read as scalars (Qwen Image 2.1: 192 tensors,
+// copying them costs 70 to 130 MB of peak footprint), and F32 weights at 4, 8 and 12 mod 16
+// measured right in both matrix kernel families on an Apple M5 (tools/mmap-align-check --gpu).
 size_t ModelLoader::mmap_required_alignment(ggml_type type, bool device_buffer) {
     if (device_buffer && (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
         return 8;
-    }
-    if (device_buffer && type == GGML_TYPE_F32) {
-        return 16;
     }
     return ggml_is_quantized(type) ? 4 : ggml_type_size(type);
 }

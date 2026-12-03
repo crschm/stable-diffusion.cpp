@@ -3,6 +3,10 @@
 // (Metal) really reads a weight correctly at those offsets.
 //
 //   mmap-align-check          table of the guard per type, no backend; exits 1 when a value differs
+//   mmap-align-check --file <model.safetensors|gguf>...
+//                             reads the files' headers (no backend) and prints per type how many tensors start at an
+//                             offset the guard maps through a GPU buffer and how many it copies (file level: a tensor
+//                             whose type the model converts is copied anyway)
 //   mmap-align-check --gpu    also places an F16, BF16 and F32 weight at every even offset (0..30 bytes past a page)
 //                             of a host block wrapped with ggml_backend_dev_buffer_from_host_ptr, as mmap_tensors does,
 //                             runs ggml_mul_mat on the GPU with 1 column (matrix-vector kernels) and 64 columns
@@ -18,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -42,7 +47,7 @@ namespace {
             size_t want;
         };
         const Case cases[] = {
-            {GGML_TYPE_F16, true, 8},  {GGML_TYPE_BF16, true, 8}, {GGML_TYPE_F32, true, 16},  {GGML_TYPE_Q8_0, true, 4},
+            {GGML_TYPE_F16, true, 8},  {GGML_TYPE_BF16, true, 8}, {GGML_TYPE_F32, true, 4},  {GGML_TYPE_Q8_0, true, 4},
             {GGML_TYPE_Q4_K, true, 4}, {GGML_TYPE_I8, true, 1},   {GGML_TYPE_I32, true, 4},   {GGML_TYPE_F16, false, 2},
             {GGML_TYPE_BF16, false, 2}, {GGML_TYPE_F32, false, 4}, {GGML_TYPE_Q8_0, false, 4}, {GGML_TYPE_I8, false, 1},
         };
@@ -57,6 +62,31 @@ namespace {
         const size_t f16 = ModelLoader::mmap_required_alignment(GGML_TYPE_F16, true);
         expect(402446 % f16 != 0 && 402452 % f16 != 0 && 402456 % f16 == 0,
                "guard F16 GPU buffer: offsets 402446 (2 mod 4) and 402452 (4 mod 8) copied, 402456 (8 mod 16) mapped");
+    }
+
+    void check_files(int argc, char** argv) {
+        for (int i = 0; i < argc; i++) {
+            ModelLoader loader;
+            if (!loader.init_from_file(argv[i])) {
+                expect(false, std::string("read ") + argv[i]);
+                continue;
+            }
+            std::map<ggml_type, std::pair<size_t, size_t>> counts;  // mapped, copied
+            std::map<ggml_type, std::pair<uint64_t, uint64_t>> bytes;
+            for (const auto& entry : loader.get_tensor_storage_map()) {
+                const TensorStorage& ts = entry.second;
+                const bool maps         = ts.offset % ModelLoader::mmap_required_alignment(ts.type, true) == 0;
+                (maps ? counts[ts.type].first : counts[ts.type].second)++;
+                (maps ? bytes[ts.type].first : bytes[ts.type].second) += ts.nbytes();
+            }
+            const char* base = std::strrchr(argv[i], '/');
+            std::printf("file %s\n", base ? base + 1 : argv[i]);
+            for (const auto& c : counts) {
+                std::printf("  %-6s GPU buffer: %5zu mapped (%8.1f MB), %5zu copied (%8.1f MB), guard %zu bytes\n",
+                            ggml_type_name(c.first), c.second.first, bytes[c.first].first / 1e6, c.second.second,
+                            bytes[c.first].second / 1e6, ModelLoader::mmap_required_alignment(c.first, true));
+            }
+        }
     }
 
     float lcg(uint32_t& s) {
@@ -190,6 +220,8 @@ int main(int argc, char** argv) {
     check_table();
     if (argc > 1 && std::strcmp(argv[1], "--gpu") == 0)
         check_gpu();
+    if (argc > 2 && std::strcmp(argv[1], "--file") == 0)
+        check_files(argc - 2, argv + 2);
     std::printf("%s: %d failures\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }
