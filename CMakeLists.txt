@@ -515,6 +515,11 @@ if (SD_BUILD_PROMPT_ATTENTION_CHECK)
     add_subdirectory(tools/prompt-attention-check)
 endif()
 
+option(SD_BUILD_MMAP_ALIGN_CHECK "sd: build the check of the mmap alignment guard (per type, and with --gpu the GPU's reads at each offset)" OFF)
+if (SD_BUILD_MMAP_ALIGN_CHECK)
+    add_subdirectory(tools/mmap-align-check)
+endif()
+
 if (SD_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()

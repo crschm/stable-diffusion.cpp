@@ -139,6 +139,9 @@ public:
     void set_n_threads(int n_threads);
     void set_wtype_override(ggml_type wtype, std::string tensor_type_rules = "");
     void process_model_files(bool enable_mmap = false, bool writable_mmap = true);
+    // File-offset alignment a tensor of this type needs to be read in place from a mapping: through a GPU
+    // device buffer over the file (device_buffer) or a CPU buffer. mmap_tensors copies tensors below it.
+    static size_t mmap_required_alignment(ggml_type type, bool device_buffer);
     std::vector<MmapTensorStore> mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
                                               std::set<std::string> ignore_tensors = {},
                                               bool writable                        = true,

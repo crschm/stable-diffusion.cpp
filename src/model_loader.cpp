@@ -1000,7 +1000,7 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
 // weights as half4/half4x4 and bfloat4/bfloat4x4 and F32 weights as float4/float4x4, which
 // Metal wants aligned to 8 and 16 bytes (Metal Shading Language specification 4.1,
 // tables 2.3 and 2.5).
-static size_t mmap_required_alignment(ggml_type type, bool device_buffer) {
+size_t ModelLoader::mmap_required_alignment(ggml_type type, bool device_buffer) {
     if (device_buffer && (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
         return 8;
     }
