@@ -629,7 +629,7 @@ namespace sd::dgl {
             prediction_ids.emplace_back(sd_prediction_name(static_cast<prediction_t>(i)));
         registry["predictor"] = make_operation(
             {required("model", Kind::Denoiser), required("condition", Kind::Dict), choice("prediction", std::move(prediction_ids), "auto"),
-             choice("zsnr", {"auto", "on", "off"}, "auto"), optional("concat", Kind::Tensor),
+             choice("zsnr", {"off", "on"}, "off"), optional("concat", Kind::Tensor),
              optional_list("ref_latents", Kind::Tensor), optional_list("ref_audios", Kind::Tensor),
              optional_list("reference_blocks", Kind::Dict), optional_list("keyframe_indices", Kind::Integer),
              choice("ref_index_mode", {"fixed", "increase", "decrease"}, "fixed"), optional("force_ref_timestep_zero", Kind::Boolean, false),

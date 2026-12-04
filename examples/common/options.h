@@ -182,9 +182,8 @@ namespace example_options {
     };
 
     inline constexpr const char* zsnr_modes[] = {
-        "auto",
-        "on",
         "off",
+        "on",
     };
 
     inline constexpr const char* preview_modes[] = {

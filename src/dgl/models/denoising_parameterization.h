@@ -17,6 +17,10 @@ namespace sd::dgl::models {
     // 4.8973451890853435e-08 so its sigma stays finite.
     std::vector<float> zero_terminal_snr_alphas_cumprod(const std::vector<float>& alphas_cumprod);
 
+    // Whether a parameterization takes the zero terminal SNR sigmas: only when asked for (`ZSNR_ON`), never from the
+    // model's tensors.
+    inline bool zero_terminal_snr_on(zsnr_mode_t mode) { return mode == ZSNR_ON; }
+
     // The discrete alphas_cumprod of the SD 1.x / SDXL scaled linear beta schedule (0.00085 to 0.012).
     std::vector<float> scaled_linear_alphas_cumprod();
 

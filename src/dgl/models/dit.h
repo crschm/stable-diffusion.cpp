@@ -51,7 +51,7 @@ namespace sd::dgl::models {
         DiT(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends);
         bool init(DiTLoadParams params);
         void apply_circular_axes(bool x, bool y);
-        std::shared_ptr<const DenoisingParameterization> make_parameterization(prediction_t prediction = PREDICTION_COUNT, zsnr_mode_t zsnr = ZSNR_AUTO);
+        std::shared_ptr<const DenoisingParameterization> make_parameterization(prediction_t prediction = PREDICTION_COUNT, zsnr_mode_t zsnr = ZSNR_OFF);
         DiffusionPrediction predict_diffusion(const Tensor<float>& x, const DenoisingParameterization& parameterization, float sigma, const SDCondition& condition, const std::vector<Tensor<float>>& references, const DiffusionPredictionOptions& options, const DiffusionPredictionStep& step);
     };
 }

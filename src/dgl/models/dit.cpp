@@ -197,9 +197,9 @@ namespace sd::dgl::models {
             prediction = default_prediction_;
         }
         const auto& tensors = model_weights->loader().get_tensor_storage_map();
-        // ComfyUI (supported_models.py, SDXL.model_type): a v_pred checkpoint that also carries `ztsnr` samples with
-        // zero terminal SNR sigmas
-        const bool zero_snr = zsnr == ZSNR_ON || (zsnr == ZSNR_AUTO && tensors.count("v_pred") && tensors.count("ztsnr"));
+        // only on request: ComfyUI turns it on for a checkpoint with `v_pred` and `ztsnr`, but here a model renders without the
+        // setting as it did before, so a server update changes no picture by itself
+        const bool zero_snr = zero_terminal_snr_on(zsnr);
         const auto key      = std::make_pair(prediction, zero_snr);
         auto found          = parameterizations_.find(key);
         if (found == parameterizations_.end()) {

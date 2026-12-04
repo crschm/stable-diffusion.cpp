@@ -72,12 +72,11 @@ enum prediction_t {
 };
 
 // Zero terminal SNR (Lin et al. 2023, "Common Diffusion Noise Schedules and Sample Steps are Flawed"): the discrete
-// sigmas of an eps or v model rescaled so the last timestep has zero signal. auto: on for a checkpoint that carries both
-// the `v_pred` and the `ztsnr` marker tensors (ComfyUI's rule), off otherwise.
+// sigmas of an eps or v model rescaled so the last timestep has zero signal. Off unless a context or the command line
+// turns it on: a model renders as before without the setting, also one that carries the `v_pred` and `ztsnr` tensors.
 enum zsnr_mode_t {
-    ZSNR_AUTO,
-    ZSNR_ON,
     ZSNR_OFF,
+    ZSNR_ON,
     ZSNR_MODE_COUNT
 };
 

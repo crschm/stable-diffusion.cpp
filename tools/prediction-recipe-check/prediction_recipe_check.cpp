@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "config.h"
 #include "core/option_types.h"
 #include "dgl/models/denoising_parameterization.h"
 #include "recipe_context.h"
@@ -81,9 +82,20 @@ int main() {
     report(throws({{"zsnr", "on"}}), "zsnr that is no boolean is refused");
     report(throws({{"sampler", "euler"}}), "unknown context field is refused");
 
-    report(str_to_zsnr_mode("auto") == ZSNR_AUTO && str_to_zsnr_mode("on") == ZSNR_ON && str_to_zsnr_mode("off") == ZSNR_OFF &&
+    report(str_to_zsnr_mode("on") == ZSNR_ON && str_to_zsnr_mode("off") == ZSNR_OFF && str_to_zsnr_mode("auto") == ZSNR_MODE_COUNT &&
                str_to_zsnr_mode("yes") == ZSNR_MODE_COUNT,
            "zsnr option values");
+    // without the setting nothing changes: the context's default is off, and off never takes the zero terminal SNR sigmas,
+    // whatever tensors the model carries (a server update renders every model as before)
+    {
+        sd::ContextConfig config;
+        report(config.zsnr == ZSNR_OFF && !sd::dgl::models::zero_terminal_snr_on(config.zsnr) &&
+                   sd::dgl::models::zero_terminal_snr_on(ZSNR_ON),
+               "zsnr is off unless asked for");
+        SDContextParams params;
+        apply_recipe_context({{"prediction", "v"}}, params);
+        report(!params.zsnr, "a context with a prediction alone leaves zsnr unset (off)");
+    }
 
     const auto alphas = sd::dgl::models::scaled_linear_alphas_cumprod();
     check_sigmas("plain", sigmas(alphas),

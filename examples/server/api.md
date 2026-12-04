@@ -365,8 +365,9 @@ uses the GPU), `prediction` (one of the `--prediction` values; without it
 the model's own detection holds, for SDXL the `v_pred` and
 `edm_vpred.sigma_max` marker tensors) and `zsnr` (`true` or `false`: zero
 terminal SNR sigmas for an eps or v model as ComfyUI's
-`rescale_zero_terminal_snr_sigmas`; without it they are on for a checkpoint
-that carries both the `v_pred` and the `ztsnr` marker tensors). Other startup
+`rescale_zero_terminal_snr_sigmas`; without it they are off, also for a
+checkpoint that carries the `v_pred` and `ztsnr` marker tensors, so a model
+renders as before). Other startup
 settings remain unchanged. Switching to a
 recipe that omits these fields restores the startup values. For example, PiD
 uses `{"vae_format": "flux"}` and Qwen Image Edit 2511 uses

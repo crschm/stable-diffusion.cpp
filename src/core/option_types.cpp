@@ -140,13 +140,12 @@ enum prediction_t str_to_prediction(const char* str) {
 }
 
 static constexpr const char* zsnr_mode_to_str[] = {
-    "auto",
-    "on",
     "off",
+    "on",
 };
 
 const char* sd_zsnr_mode_name(enum zsnr_mode_t mode) {
-    if (mode >= ZSNR_AUTO && mode < ZSNR_MODE_COUNT) {
+    if (mode >= ZSNR_OFF && mode < ZSNR_MODE_COUNT) {
         return zsnr_mode_to_str[mode];
     }
     return "NONE";

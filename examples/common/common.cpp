@@ -820,7 +820,7 @@ ArgOptions SDContextParams::get_options() {
          on_prediction_arg},
         {"",
          "--zsnr",
-         "zero terminal SNR sigmas for an eps or v model, one of [auto, on, off] (default: auto, on for a model with the v_pred and ztsnr tensors)",
+         "zero terminal SNR sigmas for an eps or v model, one of [off, on] (default: off, also for a model with the v_pred and ztsnr tensors)",
          on_zsnr_arg},
         {"",
          "--lora-apply-mode",
