@@ -179,7 +179,7 @@ namespace sd::dgl::models {
         return true;
     }
 
-    std::shared_ptr<const DenoisingParameterization> DiT::make_parameterization(prediction_t prediction) {
+    std::shared_ptr<const DenoisingParameterization> DiT::make_parameterization(prediction_t prediction, zsnr_mode_t zsnr) {
         std::lock_guard<std::recursive_mutex> lock(prediction_mutex_);
         if (prediction == PREDICTION_COUNT) {
             if (default_prediction_ == PREDICTION_COUNT) {
@@ -196,10 +196,15 @@ namespace sd::dgl::models {
             }
             prediction = default_prediction_;
         }
-        auto found = parameterizations_.find(prediction);
+        const auto& tensors = model_weights->loader().get_tensor_storage_map();
+        // ComfyUI (supported_models.py, SDXL.model_type): a v_pred checkpoint that also carries `ztsnr` samples with
+        // zero terminal SNR sigmas
+        const bool zero_snr = zsnr == ZSNR_ON || (zsnr == ZSNR_AUTO && tensors.count("v_pred") && tensors.count("ztsnr"));
+        const auto key      = std::make_pair(prediction, zero_snr);
+        auto found          = parameterizations_.find(key);
         if (found == parameterizations_.end()) {
-            auto value = std::make_shared<const DenoisingParameterization>(version(), prediction, model_weights->loader().get_tensor_storage_map(), file_alphas_cumprod);
-            found      = parameterizations_.emplace(prediction, std::move(value)).first;
+            auto value = std::make_shared<const DenoisingParameterization>(version(), prediction, tensors, file_alphas_cumprod, zero_snr);
+            found      = parameterizations_.emplace(key, std::move(value)).first;
         }
         return found->second;
     }

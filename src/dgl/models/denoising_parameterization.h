@@ -12,6 +12,14 @@
 struct Denoiser;
 
 namespace sd::dgl::models {
+    // `alphas_cumprod` rescaled to zero terminal SNR as ComfyUI's rescale_zero_terminal_snr_sigmas (model_sampling.py) does:
+    // sqrt(alphas_cumprod) shifted so the last is zero and scaled so the first keeps its value, the last then set to
+    // 4.8973451890853435e-08 so its sigma stays finite.
+    std::vector<float> zero_terminal_snr_alphas_cumprod(const std::vector<float>& alphas_cumprod);
+
+    // The discrete alphas_cumprod of the SD 1.x / SDXL scaled linear beta schedule (0.00085 to 0.012).
+    std::vector<float> scaled_linear_alphas_cumprod();
+
     class DenoisingParameterization {
         SDVersion version_;
         prediction_t prediction_;
@@ -20,7 +28,7 @@ namespace sd::dgl::models {
         std::shared_ptr<Denoiser> (*copy_)(const Denoiser&) = nullptr;
 
     public:
-        DenoisingParameterization(SDVersion version, prediction_t prediction, const String2TensorStorage& tensors, const std::vector<float>& alphas_cumprod);
+        DenoisingParameterization(SDVersion version, prediction_t prediction, const String2TensorStorage& tensors, const std::vector<float>& alphas_cumprod, bool zero_terminal_snr = false);
         prediction_t prediction() const { return prediction_; }
         Denoiser* native() const { return denoiser_.get(); }
         bool is_flow() const;

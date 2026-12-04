@@ -71,6 +71,7 @@ add_executable(${TARGET}
     server_access.cpp
     runtime.cpp
     model_catalog.cpp
+    recipe_context.cpp
     routes_models.cpp
     async_jobs.cpp
     routes_index.cpp

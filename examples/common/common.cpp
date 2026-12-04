@@ -651,6 +651,18 @@ ArgOptions SDContextParams::get_options() {
         return 1;
     };
 
+    auto on_zsnr_arg = [&](int argc, const char** argv, int index) {
+        if (++index >= argc) {
+            return -1;
+        }
+        const char* arg = argv[index];
+        if (!example_options::contains(example_options::zsnr_modes, arg)) {
+            return -1;
+        }
+        zsnr = arg;
+        return 1;
+    };
+
     auto on_lora_apply_mode_arg = [&](int argc, const char** argv, int index) {
         if (++index >= argc) {
             return -1;
@@ -806,6 +818,10 @@ ArgOptions SDContextParams::get_options() {
          "--prediction",
          "prediction type override, one of [eps, v, edm_v, flow, flux_flow, sefi_flow, minit2i_flow, sensenova_u1_flow, flux3_flow, h3_av_flow, ming_image_flow]",
          on_prediction_arg},
+        {"",
+         "--zsnr",
+         "zero terminal SNR sigmas for an eps or v model, one of [auto, on, off] (default: auto, on for a model with the v_pred and ztsnr tensors)",
+         on_zsnr_arg},
         {"",
          "--lora-apply-mode",
          "Select auto (default), merge (merge into model weights), or forward (apply in the forward graph). "
@@ -1012,6 +1028,7 @@ std::string SDContextParams::to_string() const {
         << "  vae_conv_direct: " << vae_conv_direct << ",\n"
         << "  taesd_preview_only: " << taesd_preview_only << ",\n"
         << "  prediction: " << prediction << ",\n"
+        << "  zsnr: " << zsnr << ",\n"
         << "  lora_apply_mode: " << lora_apply_mode << ",\n"
         << "  force_sdxl_vae_conv_scale: " << force_sdxl_vae_conv_scale << "\n"
         << "}";
@@ -1080,6 +1097,7 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_string("rng_type", rng_type);
     opt.set_string("sampler_rng_type", sampler_rng_type);
     opt.set_string("prediction", prediction);
+    opt.set_string("zsnr", zsnr);
     opt.set_string("lora_apply_mode", lora_apply_mode);
     opt.set_bool("enable_mmap", enable_mmap);
     opt.set_string("attn_type", attn_type);

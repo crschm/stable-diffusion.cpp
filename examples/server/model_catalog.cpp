@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/log.h"
+#include "recipe_context.h"
 #include "recipes_builtin.h"
 
 namespace fs = std::filesystem;
@@ -330,29 +331,6 @@ static void apply_recipe_defaults(const json& defaults, SDGenerationParams& para
             throw std::runtime_error(std::string("unknown ") + key);
         if (!params.sample_params.scheduler && !params.high_noise_sample_params.scheduler)
             sample.scheduler = name;
-    }
-}
-
-static void apply_recipe_context(const json& settings, SDContextParams& params) {
-    check_keys(settings, {"vae_format", "model_args", "backend", "params_backend"});
-    if (settings.contains("vae_format")) {
-        const auto format = settings.at("vae_format").get<std::string>();
-        if (format != "auto" && format != "flux" && format != "sd3" && format != "flux2" && format != "wan")
-            throw std::runtime_error("unknown vae_format");
-        if (!params.vae_format)
-            params.vae_format = format;
-    }
-    if (settings.contains("model_args")) {
-        if (!params.model_args)
-            params.model_args = settings.at("model_args").get<std::string>();
-    }
-    if (settings.contains("backend")) {
-        if (!params.backend)
-            params.backend = settings.at("backend").get<std::string>();
-    }
-    if (settings.contains("params_backend")) {
-        if (!params.params_backend)
-            params.params_backend = settings.at("params_backend").get<std::string>();
     }
 }
 

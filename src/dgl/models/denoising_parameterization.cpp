@@ -36,7 +36,30 @@ namespace sd::dgl::models {
         }
     }
 
-    DenoisingParameterization::DenoisingParameterization(SDVersion version, prediction_t prediction, const String2TensorStorage& tensors, const std::vector<float>& file_alphas)
+    std::vector<float> zero_terminal_snr_alphas_cumprod(const std::vector<float>& alphas_cumprod) {
+        std::vector<float> out(alphas_cumprod.size());
+        if (alphas_cumprod.empty())
+            return out;
+        std::vector<double> sqrt_bar(alphas_cumprod.size());
+        for (size_t i = 0; i < alphas_cumprod.size(); i++)
+            sqrt_bar[i] = std::sqrt(double(alphas_cumprod[i]));
+        const double first = sqrt_bar.front();
+        const double last  = sqrt_bar.back();
+        for (size_t i = 0; i < sqrt_bar.size(); i++) {
+            const double shifted = (sqrt_bar[i] - last) * first / (first - last);
+            out[i]               = float(shifted * shifted);
+        }
+        out.back() = 4.8973451890853435e-08f;
+        return out;
+    }
+
+    std::vector<float> scaled_linear_alphas_cumprod() {
+        std::vector<float> out(TIMESTEPS);
+        calculate_alphas_cumprod(out.data());
+        return out;
+    }
+
+    DenoisingParameterization::DenoisingParameterization(SDVersion version, prediction_t prediction, const String2TensorStorage& tensors, const std::vector<float>& file_alphas, bool zero_terminal_snr)
         : version_(version), prediction_(prediction) {
         const auto* definition = find_model_definition(version);
         if (!definition)
@@ -130,6 +153,10 @@ namespace sd::dgl::models {
             calculate_alphas_cumprod_linear_beta(alphas_cumprod.data(), 0.0001f, 0.02f);
         } else {
             calculate_alphas_cumprod(alphas_cumprod.data());
+        }
+        if (zero_terminal_snr) {
+            LOG_INFO("using zero terminal SNR sigmas");
+            alphas_cumprod = zero_terminal_snr_alphas_cumprod(alphas_cumprod);
         }
         for (int i = 0; i < TIMESTEPS; i++) {
             comp_vis_denoiser->sigmas[i]     = std::sqrt((1 - alphas_cumprod[i]) / alphas_cumprod[i]);

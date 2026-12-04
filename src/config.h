@@ -94,6 +94,7 @@ namespace sd {
         enum rng_type_t rng_type {};
         enum rng_type_t sampler_rng_type {};
         enum prediction_t prediction {};
+        enum zsnr_mode_t zsnr {};
         enum lora_apply_mode_t lora_apply_mode {};
         bool enable_mmap{};
         bool flash_attn{};

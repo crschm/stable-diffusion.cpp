@@ -71,6 +71,16 @@ enum prediction_t {
     PREDICTION_COUNT
 };
 
+// Zero terminal SNR (Lin et al. 2023, "Common Diffusion Noise Schedules and Sample Steps are Flawed"): the discrete
+// sigmas of an eps or v model rescaled so the last timestep has zero signal. auto: on for a checkpoint that carries both
+// the `v_pred` and the `ztsnr` marker tensors (ComfyUI's rule), off otherwise.
+enum zsnr_mode_t {
+    ZSNR_AUTO,
+    ZSNR_ON,
+    ZSNR_OFF,
+    ZSNR_MODE_COUNT
+};
+
 enum lora_apply_mode_t {
     LORA_APPLY_AUTO,
     LORA_APPLY_MERGE,
@@ -139,6 +149,10 @@ enum scheduler_t str_to_scheduler(const char* str);
 const char* sd_prediction_name(enum prediction_t prediction);
 
 enum prediction_t str_to_prediction(const char* str);
+
+const char* sd_zsnr_mode_name(enum zsnr_mode_t mode);
+
+enum zsnr_mode_t str_to_zsnr_mode(const char* str);
 
 const char* sd_lora_apply_mode_name(enum lora_apply_mode_t mode);
 

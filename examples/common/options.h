@@ -166,6 +166,27 @@ namespace example_options {
         "llada_image",
     };
 
+    // The values of --prediction and of a recipe's context.prediction (src/core/option_types.cpp, prediction_to_str).
+    inline constexpr const char* predictions[] = {
+        "eps",
+        "v",
+        "edm_v",
+        "flow",
+        "flux_flow",
+        "sefi_flow",
+        "minit2i_flow",
+        "sensenova_u1_flow",
+        "flux3_flow",
+        "h3_av_flow",
+        "ming_image_flow",
+    };
+
+    inline constexpr const char* zsnr_modes[] = {
+        "auto",
+        "on",
+        "off",
+    };
+
     inline constexpr const char* preview_modes[] = {
         "none",
         "proj",

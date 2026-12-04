@@ -52,6 +52,7 @@ namespace sd {
         rng_type                  = CUDA_RNG;
         sampler_rng_type          = RNG_TYPE_COUNT;
         prediction                = PREDICTION_COUNT;
+        zsnr                      = ZSNR_AUTO;
         lora_apply_mode           = LORA_APPLY_AUTO;
         max_vram                  = nullptr;
         disable_prefetch          = false;

@@ -130,7 +130,8 @@ namespace sd::dgl {
         ModelPredictor output;
         output.model                           = object<models::DiffusionModel>(args, "model");
         auto& engine                           = output.dit();
-        output.parameterization                = engine.make_parameterization(str_to_prediction(get_string(args, "prediction").c_str()));
+        output.parameterization                = engine.make_parameterization(str_to_prediction(get_string(args, "prediction").c_str()),
+                                                                             str_to_zsnr_mode(get_string(args, "zsnr").c_str()));
         const auto ref_index_mode              = get_string(args, "ref_index_mode");
         output.options.ref_index_mode          = ref_index_mode == "increase"   ? Rope::RefIndexMode::INCREASE
                                                  : ref_index_mode == "decrease" ? Rope::RefIndexMode::DECREASE

@@ -21,7 +21,7 @@ namespace sd::dgl::models {
         ModelRuntime runtime_;
         prediction_t default_prediction_ = PREDICTION_COUNT;
         std::recursive_mutex prediction_mutex_;
-        std::map<prediction_t, std::shared_ptr<const DenoisingParameterization>> parameterizations_;
+        std::map<std::pair<prediction_t, bool>, std::shared_ptr<const DenoisingParameterization>> parameterizations_;
 
         bool refresh_weights() override { return runtime_.refresh_weights(); }
         bool attach_loras() override { return runtime_.attach_loras(); }
@@ -51,7 +51,7 @@ namespace sd::dgl::models {
         DiT(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends);
         bool init(DiTLoadParams params);
         void apply_circular_axes(bool x, bool y);
-        std::shared_ptr<const DenoisingParameterization> make_parameterization(prediction_t prediction = PREDICTION_COUNT);
+        std::shared_ptr<const DenoisingParameterization> make_parameterization(prediction_t prediction = PREDICTION_COUNT, zsnr_mode_t zsnr = ZSNR_AUTO);
         DiffusionPrediction predict_diffusion(const Tensor<float>& x, const DenoisingParameterization& parameterization, float sigma, const SDCondition& condition, const std::vector<Tensor<float>>& references, const DiffusionPredictionOptions& options, const DiffusionPredictionStep& step);
     };
 }

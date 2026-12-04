@@ -226,6 +226,7 @@ namespace sd::api {
                                                                                                                                                                                                                                         : definition.sampling.default_scheduler;
         }
         const auto predictor_options = arguments({{"prediction", settings.prediction == PREDICTION_COUNT ? "auto" : sd_prediction_name(settings.prediction)},
+                                                  {"zsnr", sd_zsnr_mode_name(settings.zsnr)},
                                                   {"guidance", image.sample_params.guidance.distilled_guidance},
                                                   {"circular_x", image.circular_x},
                                                   {"circular_y", image.circular_y}});

@@ -139,6 +139,28 @@ enum prediction_t str_to_prediction(const char* str) {
     return PREDICTION_COUNT;
 }
 
+static constexpr const char* zsnr_mode_to_str[] = {
+    "auto",
+    "on",
+    "off",
+};
+
+const char* sd_zsnr_mode_name(enum zsnr_mode_t mode) {
+    if (mode >= ZSNR_AUTO && mode < ZSNR_MODE_COUNT) {
+        return zsnr_mode_to_str[mode];
+    }
+    return "NONE";
+}
+
+enum zsnr_mode_t str_to_zsnr_mode(const char* str) {
+    for (int i = 0; i < ZSNR_MODE_COUNT; i++) {
+        if (!strcmp(str, zsnr_mode_to_str[i])) {
+            return (enum zsnr_mode_t)i;
+        }
+    }
+    return ZSNR_MODE_COUNT;
+}
+
 static constexpr const char* preview_to_str[] = {
     "none",
     "proj",

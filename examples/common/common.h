@@ -191,6 +191,7 @@ struct SDContextParams {
     std::optional<bool> taesd_preview_only;
 
     std::optional<std::string> prediction;
+    std::optional<std::string> zsnr;
     std::optional<std::string> lora_apply_mode;
 
     std::optional<bool> force_sdxl_vae_conv_scale;

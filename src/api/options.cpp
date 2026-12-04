@@ -334,6 +334,7 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.boolean("vae_conv_direct", &sd::ContextConfig::vae_conv_direct);
     ctx.choice("vae_format", &sd::ContextConfig::vae_format, parse_vae_format, SD_VAE_FORMAT_COUNT);
     ctx.choice("wtype", &sd::ContextConfig::wtype, str_to_sd_type, SD_TYPE_COUNT, true);
+    ctx.choice("zsnr", &sd::ContextConfig::zsnr, str_to_zsnr_mode, ZSNR_MODE_COUNT);
 
     auto attn_type = parameter<std::string>(
         "attn_type", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.attn_type = value.c_str(); });

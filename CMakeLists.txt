@@ -520,6 +520,11 @@ if (SD_BUILD_MMAP_ALIGN_CHECK)
     add_subdirectory(tools/mmap-align-check)
 endif()
 
+option(SD_BUILD_PREDICTION_RECIPE_CHECK "sd: build the check of a recipe's context.prediction and zsnr and the zero terminal SNR sigmas" OFF)
+if (SD_BUILD_PREDICTION_RECIPE_CHECK)
+    add_subdirectory(tools/prediction-recipe-check)
+endif()
+
 if (SD_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
