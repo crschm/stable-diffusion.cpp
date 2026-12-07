@@ -13,7 +13,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -35,13 +38,26 @@ namespace {
         {"vae-like 64x64x64 -> 128", 64, 64, 64, 128, 3, 1, 1, 1.f / 128.f, true},
     };
 
+    // `conv2d-check time <reps>`: VAE-sized shapes, no CPU reference.
+    const std::vector<Case> time_cases = {
+        {"vae 64x64x128 -> 128", 64, 64, 128, 128, 3, 1, 1, 1.f, true},
+        {"vae 128x128x128 -> 128", 128, 128, 128, 128, 3, 1, 1, 1.f, true},
+        {"vae 128x128x256 -> 256", 128, 128, 256, 256, 3, 1, 1, 1.f, true},
+        {"vae 256x256x128 -> 128", 256, 256, 128, 128, 3, 1, 1, 1.f, true},
+        {"vae 1x1 128x128x256 -> 256", 128, 128, 256, 256, 1, 1, 0, 1.f, true},
+    };
+    struct Timing {
+        int reps = 0;
+        double median = 0, min = 0;
+    };
+
     struct Run {
         std::vector<float> out;
         bool ok = false;
     };
 
     Run compute(ggml_backend_t backend, const Case& c, const std::vector<float>& x, const std::vector<ggml_fp16_t>& w,
-                const std::vector<float>& b, bool custom) {
+                const std::vector<float>& b, bool custom, Timing* timing = nullptr) {
         Run r;
         ggml_context* ctx = ggml_init({ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true});
         ggml_tensor* tx   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.w, c.h, c.ic, 1);
@@ -78,6 +94,20 @@ namespace {
             r.out.resize(ggml_nelements(out));
             ggml_backend_tensor_get(out, r.out.data(), 0, ggml_nbytes(out));
             r.ok = true;
+            if (timing && timing->reps > 0) {
+                std::vector<double> t;
+                for (int i = 0; i < timing->reps && r.ok; ++i) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    r.ok          = ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
+                    ggml_backend_synchronize(backend);
+                    t.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+                }
+                std::sort(t.begin(), t.end());
+                if (!t.empty()) {
+                    timing->median = t[t.size() / 2];
+                    timing->min    = t.front();
+                }
+            }
         }
         ggml_gallocr_free(alloc);
         ggml_backend_buffer_free(data);
@@ -87,13 +117,45 @@ namespace {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!dev)
         return 1;
     ggml_backend_t gpu = ggml_backend_dev_init(dev, nullptr);
     sd_ggml_register_extensions(gpu);
+    if (argc >= 2 && std::strcmp(argv[1], "time") == 0) {
+        // ours: the sd.conv2d op; with SD_METAL_CONV2D=0 it is unsupported, so the same shape runs as ggml's im2col + matmul
+        const char* sw   = std::getenv("SD_METAL_CONV2D");
+        const bool ours  = !(sw && std::strcmp(sw, "0") == 0);
+        const int reps   = argc >= 3 ? std::atoi(argv[2]) : 50;
+        printf("kernel: %s\n", ours ? "sd.conv2d Metal kernel" : "ggml conv_2d im2col + matmul (SD_METAL_CONV2D=0)");
+        int failures = 0;
+        for (const auto& c : time_cases) {
+            std::mt19937 rng(11);
+            std::normal_distribution<float> normal(0.f, 1.f);
+            std::vector<float> x(size_t(c.w * c.h * c.ic)), b(size_t(c.oc));
+            std::vector<ggml_fp16_t> w(size_t(c.k * c.k * c.ic * c.oc));
+            for (auto& v : x)
+                v = normal(rng);
+            for (auto& v : w)
+                v = ggml_fp32_to_fp16(normal(rng) * 0.1f);
+            for (auto& v : b)
+                v = normal(rng);
+            Timing t;
+            t.reps = reps;
+            Run g  = compute(gpu, c, x, w, b, ours, &t);
+            if (!g.ok) {
+                printf("TIME %-30s graph failed\n", c.name);
+                ++failures;
+                continue;
+            }
+            printf("TIME %-30s median %.1f us (min %.1f) over %d reps\n", c.name, t.median, t.min, reps);
+        }
+        printf("%s\n", failures ? "FAILED" : "DONE");
+        fflush(stdout);
+        std::_Exit(failures ? 1 : 0);
+    }
     ggml_backend_t cpu = ggml_backend_cpu_init();
     bool pass          = true;
     for (const auto& c : cases) {
