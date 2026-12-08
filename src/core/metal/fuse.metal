@@ -1,3 +1,8 @@
+// Fused kernels of the sd.cpp fork. The Hadamard-256 stages and the row
+// maximum reduction of the quantizing kernels follow libccv/nnc's
+// quantize_activation (lib/nnc/mfa/kernels/NAInt8MatMulKernel.cpp, BSD-3-Clause,
+// Copyright (c) Liu Liu; see third_party/nnc-kernels/COPYING).
+
 #include <metal_stdlib>
 using namespace metal;
 

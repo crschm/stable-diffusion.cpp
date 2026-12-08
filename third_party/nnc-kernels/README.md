@@ -16,8 +16,12 @@ the revision s4nnc `18f901c` pins.
 
 ## Files
 
-Copied unchanged from ccv `lib/nnc/mfa/` into `lib/nnc/mfa/` (same relative
-paths, so includes and future updates stay one-to-one):
+Copied from ccv `lib/nnc/mfa/` into `lib/nnc/mfa/` (same relative paths, so
+includes and future updates stay one-to-one). Unchanged except six files:
+`kernels/NAInt8MatMulDescriptor.{hpp,cpp}`, `kernels/NAInt8MatMulKernel.{hpp,cpp}`
+and `kernels/NAInt8MatMulKernelDescriptor.{hpp,cpp}` carry the additions
+`outputFP16` and `sourceFP16` (F16 input and output of the matmul), marked
+"sd.cpp fork addition" in the source:
 
 | File | Role |
 |---|---|
@@ -74,3 +78,14 @@ ninja -C build-nnck && build-nnck/nnck_selftest
 
 `nnck_selftest --time 20` adds median GPU times of the matmul. On a GPU without
 Neural Accelerators the test prints SKIP.
+
+## Licenses
+
+- libccv/nnc: BSD-3-Clause, `COPYING`.
+- Five of the copied files derive from Philip Turner's
+  [metal-flash-attention](https://github.com/philipturner/metal-flash-attention)
+  (MIT, `COPYING.mfa`), as they came into ccv: `ccv_nnc_mfa_error.hpp`,
+  `ccv_nnc_mfa_hash.hpp`, `kernels/GEMMOperandPrecision.hpp`,
+  `kernels/AttentionOperand.hpp`, `kernels/AttentionKernelType.hpp`.
+- Apple metal-cpp: Apache-2.0 (`lib/nnc/mfa/3rdparty/metal-cpp`), MLX: MIT
+  (`lib/nnc/mfa/3rdparty/mlx/LICENSE`).
