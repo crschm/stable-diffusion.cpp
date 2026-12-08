@@ -1,3 +1,11 @@
+> **About this fork (branch `nnc-up`).** This is a personal fork of
+> [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
+> with Metal kernels for Apple Silicon (INT8 matmul and INT8 attention on the
+> M5 GPU's Neural Accelerators, fused quantize kernels, conv2d, rope, rms_norm)
+> and a few server additions. The changes were written with an AI coding
+> assistant (Claude); they are offered for discussion, not as pull requests.
+> Third-party code and its licenses: `third_party/nnc-kernels/README.md`.
+
 <p align="center">
   <img src="./assets/logo.png" width="360x">
 </p>
