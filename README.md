@@ -10,7 +10,7 @@ Around them the fork adds a few Metal kernels of its own: fused kernels that sav
 
 ## How much faster
 
-Measured on a MacBook Air M5 (32 GB, fanless), against upstream master `4e1f8e1` with the same model files and arguments: 1024x1024, 8 steps, euler, CFG 1, `--mmap --flash-attn on`, 4 images per run, median of images 2 to 4.
+Measured on an Apple M5 with 32 GB, watching for GPU throttling during the runs, against upstream master `4e1f8e1` with the same model files and arguments: 1024x1024, 8 steps, euler, CFG 1, `--mmap --flash-attn on`, 4 images per run, median of images 2 to 4.
 
 | Model | Sampling, upstream | Sampling, fork | Faster | VAE decode, upstream | VAE decode, fork |
 |---|---|---|---|---|---|
