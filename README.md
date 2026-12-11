@@ -29,7 +29,7 @@ Build as upstream with `-DSD_METAL=ON`; the library is built along (`third_party
 
 ## Upstream
 
-The branch `nnc-up` is rebased on current upstream master. We have proposed the library to upstream in [#2571](https://github.com/leejet/stable-diffusion.cpp/issues/2571) and would like to bring it in as pull requests.
+The branch `nnc-up` is rebased on current upstream master. The library is proposed to upstream in [#2571](https://github.com/leejet/stable-diffusion.cpp/issues/2571), to be brought in as pull requests.
 
 ## Licences
 
