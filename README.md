@@ -1,10 +1,43 @@
-> **About this fork (branch `nnc-up`).** This is a personal fork of
-> [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
-> with Metal kernels for Apple Silicon (INT8 matmul and INT8 attention on the
-> M5 GPU's Neural Accelerators, fused quantize kernels, conv2d, rms_norm)
-> and a few server additions. The changes were written with an AI coding
-> assistant (Claude); they are offered for discussion, not as pull requests.
-> Third-party code and its licenses: `third_party/nnc-kernels/README.md`.
+# stable-diffusion.cpp with Metal kernels for Apple M5 (fork)
+
+**TL;DR:** This fork brings the Metal kernels of the [libccv/nnc](https://github.com/liuliu/ccv) library into stable-diffusion.cpp. On a Mac with an M5 chip they run the heavy INT8 math on the GPU's Neural Accelerators, and sampling becomes 2.6 to 2.9 times faster than upstream. On every other Mac the fork behaves like upstream.
+
+## What it adds
+
+Two kernels come from libccv/nnc: an INT8 matrix multiplication and an INT8 attention, both built for the Neural Accelerators of the M5 GPU. They take over the linear layers and the attention of models stored in the INT8 ConvRot and W4A8 ConvRot formats.
+
+Around them the fork adds a few Metal kernels of its own: fused kernels that save memory round trips between operations, a Conv2D through Metal Performance Shaders Graph, and an RMS norm without transposing copies. With all kernels on, the VAE decode is faster too (table below).
+
+## How much faster
+
+Measured on a MacBook Air M5 (32 GB, fanless), against upstream master `4e1f8e1` with the same model files and arguments: 1024x1024, 8 steps, euler, CFG 1, `--mmap --flash-attn on`, 4 images per run, median of images 2 to 4.
+
+| Model | Sampling, upstream | Sampling, fork | Faster | VAE decode, upstream | VAE decode, fork |
+|---|---|---|---|---|---|
+| Qwen Image 2.1 Turbo (INT8 ConvRot) | 137 s | 52 s | 2.6x | 27 s | 12 s |
+| FLUX.3 Image Klein (W4A8 ConvRot) | 98 s | 34 s | 2.9x | 18 s | 10 s |
+
+As with any change of quantization, the images differ slightly from upstream for the same seed.
+
+## Limits
+
+The two libccv/nnc kernels need the Neural Accelerators, which only the M5 generation has. On M1 to M4 they stay off by themselves and the fork takes upstream's Metal path. The fused kernels, Conv2D and RMS norm would run on any Apple GPU, but they have only been measured on the M5.
+
+## Building and switching kernels off
+
+Build as upstream with `-DSD_METAL=ON`; the library is built along (`third_party/nnc-kernels`). All kernels are on by default. Each one can be switched off with an environment variable set to `0`: `SD_METAL_NNC_INT8`, `SD_METAL_NNC_ATTENTION`, `SD_METAL_CONV2D`, `SD_METAL_RMS_NORM`. `SD_METAL_FUSE_OFF` takes the names of fusions to skip.
+
+## Upstream
+
+The branch `nnc-up` is rebased on current upstream master. We have proposed the library to upstream in [#2571](https://github.com/leejet/stable-diffusion.cpp/issues/2571) and would like to bring it in as pull requests.
+
+## Licences
+
+libccv/nnc is BSD-3-Clause (Copyright (c) 2010, Liu Liu); some parts come from Metal FlashAttention (MIT). Full texts and the list of changed files: [`third_party/nnc-kernels/README.md`](third_party/nnc-kernels/README.md). The rest of the fork is under upstream's licence.
+
+---
+
+*Below: upstream's README, unchanged.*
 
 <p align="center">
   <img src="./assets/logo.png" width="360x">
