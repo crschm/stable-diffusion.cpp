@@ -702,6 +702,13 @@ ArgOptions SDContextParams::get_options() {
              return 0;
          }},
         {"",
+         "--vae-conv2d",
+         "enable packed 2D convolution for Wan-style VAE decoding on Metal (default: off); rounds activations to FP16 and may increase memory use with temporal tiling",
+         [this](int, const char**, int) {
+             vae_conv2d = true;
+             return 0;
+         }},
+        {"",
          "--linear-type",
          "auto|i8|raw or module assignments, e.g. dit=i8 or i8,te=raw. Default: auto (currently equivalent to raw)",
          [this](int argc, const char** argv, int index) {
@@ -1026,6 +1033,7 @@ std::string SDContextParams::to_string() const {
         << "  attn_scale: " << attn_scale << ",\n"
         << "  diffusion_conv_direct: " << diffusion_conv_direct << ",\n"
         << "  vae_conv_direct: " << vae_conv_direct << ",\n"
+        << "  vae_conv2d: " << vae_conv2d << ",\n"
         << "  taesd_preview_only: " << taesd_preview_only << ",\n"
         << "  prediction: " << prediction << ",\n"
         << "  zsnr: " << zsnr << ",\n"
@@ -1108,6 +1116,7 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_bool("tae_preview_only", taesd_preview_only);
     opt.set_bool("diffusion_conv_direct", diffusion_conv_direct);
     opt.set_bool("vae_conv_direct", vae_conv_direct);
+    opt.set_bool("vae_conv2d", vae_conv2d);
     opt.set_bool("force_sdxl_vae_conv_scale", force_sdxl_vae_conv_scale);
     opt.set_string("vae_format", vae_format);
     opt.set_string("max_vram", max_vram);

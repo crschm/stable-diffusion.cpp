@@ -185,10 +185,12 @@ namespace sd::dgl {
         models::VAELoadParams params{
             read_model_params(args),
             formats.at(get_string(args, "vae_format")),
+            get_bool(args, "vae_conv2d"),
         };
         PreparedResource prepared;
         prepared.key           = normalized_model_params(params.model, prepared);
         prepared.key["format"] = int(params.format);
+        prepared.key["conv2d"] = params.conv2d;
         prepared.load          = [params = std::move(params)](ResourceLoadRequest& request) mutable {
             const auto path = params.model.path;
             return make_model<models::VAE>(request, std::move(params), path);

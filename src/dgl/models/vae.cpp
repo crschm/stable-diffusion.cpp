@@ -35,6 +35,7 @@ namespace sd::dgl::models {
 
     bool VAE::init(VAELoadParams params) {
         format_ = params.format;
+        conv2d_ = params.conv2d;
         return runtime_.init(std::move(params.model), load_component_catalog<ModelComponent::VAE>);
     }
 
@@ -56,6 +57,7 @@ namespace sd::dgl::models {
     bool VAE::build_variant(const Model& source, ModelLoader loader) {
         const auto& base = static_cast<const VAE&>(source);
         format_          = base.format_;
+        conv2d_          = base.conv2d_;
         tae_             = base.tae_;
         decode_only_     = base.decode_only_;
         return runtime_.build_variant(base.runtime_, std::move(loader));
@@ -69,6 +71,7 @@ namespace sd::dgl::models {
         if (!first_stage_model)
             return false;
         runtime_.configure_runner(*first_stage_model, true);
+        first_stage_model->set_vae_conv2d_enabled(conv2d_);
         return runtime_.register_runner_params(runtime_.component, first_stage_model);
     }
 

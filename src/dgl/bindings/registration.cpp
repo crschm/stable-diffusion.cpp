@@ -493,6 +493,7 @@ namespace sd::dgl {
             {
                 family_from,
                 choice("vae_format", {"auto", "flux", "sd3", "flux2", "wan"}, "auto"),
+                optional("vae_conv2d", Kind::Boolean, false),
             });
         registry["load_tae"] = component_loader<models::VAE>(
             SDBackendModule::VAE, family, load_tae, {family_from, optional("decode_only", Kind::Boolean, false)});

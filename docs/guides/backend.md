@@ -269,6 +269,22 @@ Library callers can set the `conv_direct_mode` context-option key with
 `sd_opt_set_string()` to the same string; unset or empty selects `auto` while honoring legacy true
 flags. The context copies the string.
 
+## Packed VAE convolution on Metal (`--vae-conv2d`)
+
+`--vae-conv2d` enables packed 2D convolution for supported Wan-style VAE
+decoding on Metal. It is disabled by default and does not change encoding.
+It also applies to image models sharing the Wan VAE implementation. Other
+backends and unsupported tensor types or shapes retain the existing path.
+
+This option rounds convolution activations to FP16 and can change output
+pixels. Check output quality for the model you use. Packing may increase
+memory use, particularly with temporal tiling; automatic memory recovery may
+retry decoding with a different tiling configuration. It is separate from
+`--conv-direct` and does not enable direct convolution.
+
+Library callers can set the `vae_conv2d` context-option key with
+`sd_opt_set_bool()`. In DGL, pass `vae_conv2d = true` to `load_vae`.
+
 ## Attention type (`--attn-type`)
 
 `--attn-type` selects the attention implementation for each module and defaults

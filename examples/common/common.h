@@ -188,6 +188,7 @@ struct SDContextParams {
     std::optional<std::string> linear_type;
     std::optional<bool> diffusion_conv_direct;
     std::optional<bool> vae_conv_direct;
+    std::optional<bool> vae_conv2d;
     std::optional<bool> taesd_preview_only;
 
     std::optional<std::string> prediction;

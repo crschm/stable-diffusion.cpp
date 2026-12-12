@@ -331,6 +331,7 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.string("tensor_type_rules", &sd::ContextConfig::tensor_type_rules);
     ctx.string("tokenizer", &sd::ContextConfig::tokenizer);
     ctx.string("uncond_diffusion_model_path", &sd::ContextConfig::uncond_diffusion_model_path);
+    ctx.boolean("vae_conv2d", &sd::ContextConfig::vae_conv2d);
     ctx.boolean("vae_conv_direct", &sd::ContextConfig::vae_conv_direct);
     ctx.choice("vae_format", &sd::ContextConfig::vae_format, parse_vae_format, SD_VAE_FORMAT_COUNT);
     ctx.choice("wtype", &sd::ContextConfig::wtype, str_to_sd_type, SD_TYPE_COUNT, true);

@@ -198,6 +198,8 @@ namespace sd::api {
         if (sd_version_is_sdxl(definition.version) && !tae &&
             (settings.force_sdxl_vae_conv_scale || text(settings.vae_path).empty()))
             vae_options["conv_scale"] = 0.03125;
+        if (!tae && settings.vae_conv2d)
+            vae_options["vae_conv2d"] = true;
         if (!tae && settings.vae_format != SD_VAE_FORMAT_AUTO) {
             static const char* formats[]{"flux", "sd3", "flux2", "wan"};
             vae_options["vae_format"] = formats[int(settings.vae_format)];

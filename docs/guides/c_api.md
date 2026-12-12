@@ -554,6 +554,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `tokenizer` | `string` | context |
 | `uncond_diffusion_model_path` | `string` | context |
 | `vace_strength` | `float` | video |
+| `vae_conv2d` | `bool` | context |
 | `vae_conv_direct` | `bool` | context |
 | `vae_format` | `string` | context |
 | `vae_path` | `string` | context |

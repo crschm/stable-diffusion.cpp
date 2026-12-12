@@ -12,6 +12,7 @@ namespace sd::dgl::models {
     struct VAELoadParams {
         ModelLoadParams model;
         sd_vae_format_t format = SD_VAE_FORMAT_AUTO;
+        bool conv2d            = false;
     };
 
     class VAE final : public Model {
@@ -26,6 +27,7 @@ namespace sd::dgl::models {
         bool tae_               = false;
         bool decode_only_       = false;
         sd_vae_format_t format_ = SD_VAE_FORMAT_AUTO;
+        bool conv2d_            = false;
 
     public:
         SDVersion version() const { return runtime_.version; }

@@ -102,6 +102,7 @@ namespace sd {
         bool tae_preview_only{};
         bool diffusion_conv_direct{};
         bool vae_conv_direct{};
+        bool vae_conv2d{};
         bool force_sdxl_vae_conv_scale{};
         enum sd_vae_format_t vae_format {};
         const char* max_vram{};  // Optional per-device GiB budget for managed weights and runner buffers; 0 uses live free VRAM without an explicit budget
