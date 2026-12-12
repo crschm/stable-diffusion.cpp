@@ -19,7 +19,7 @@
 // Accelerators as well (comparisons on an M5; the INT8 attention keeps the
 // higher priority unless SD_METAL_NNC_ATTENTION=0). ggml's kernel stays for
 // every node it does not take (shape, type, sinks, ALiBi, soft-capping,
-// per-head masks, pipelines that fail to build, queries below the threshold).
+// per-head masks, pipelines that fail to build).
 #include "core/ggml_extensions.h"
 #include "ggml-ext-metal.h"
 #include "int8_source.h"
@@ -399,12 +399,11 @@ namespace sd_metal_attention {
         return describe_mfa(static_cast<Kernels*>(user_data), node, &s);
     }
 
-    // Queries from 1024 tokens up: measured 1.4-2x faster than ggml's kernel on an
-    // M5 with the Neural Accelerators switched off (Qwen Image 2.1 at 512 and 1024,
-    // SDXL self and cross attention at 1024). Shorter queries (text encoders,
-    // small UNet levels) keep ggml's kernel. Own threshold, 2026-12-12.
-    static bool mfa_preferred(ggml_backend_dev_t, const ggml_tensor* node, void*) {
-        return node->src[0]->ne[1] >= 1024;
+    // Every node MFA supports: measured 1.4-2.9x faster than ggml's kernel on an
+    // M5 with the Neural Accelerators switched off, from text-encoder shapes
+    // (77 x 77) to Qwen Image 2.1 at 1024 (4096 x 4352), self and cross attention.
+    static bool mfa_preferred(ggml_backend_dev_t, const ggml_tensor*, void*) {
+        return true;
     }
 
     static ggml_status mfa_prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void* user_data) {
