@@ -8,6 +8,18 @@
 // to ggml's result). ggml's kernel stays for every node
 // the override does not take (shape, type, sinks, ALiBi, soft-capping,
 // per-head masks, sequences below the preference threshold).
+//
+// GPUs without Neural Accelerators (GPU families Apple7 to Apple9: M1 to M4)
+// get nnc's FP16 Metal FlashAttention instead (ccv's AttentionKernel with
+// ccv's precompiled asynchronous-copy libraries, the kernel Draw Things runs
+// there, third_party/nnc-kernels nnck_mfa_*): Q, K
+// and V in FP16, S and P in FP16 like Draw Things (SD_METAL_MFA_ATTENTION_F32=1
+// keeps them in FP32), O written straight into the F32 output.
+// SD_METAL_MFA_ATTENTION=0 disables it, =1 registers it on a GPU with Neural
+// Accelerators as well (comparisons on an M5; the INT8 attention keeps the
+// higher priority unless SD_METAL_NNC_ATTENTION=0). ggml's kernel stays for
+// every node it does not take (shape, type, sinks, ALiBi, soft-capping,
+// per-head masks, pipelines that fail to build, queries below the threshold).
 #include "core/ggml_extensions.h"
 #include "ggml-ext-metal.h"
 #include "int8_source.h"
@@ -33,6 +45,8 @@ namespace sd_metal_attention {
         ggml_ext_metal_submit_fn submit            = nullptr;
         nnck_context* nnc                          = nullptr;
         bool quantize_pv                           = true;
+        nnck_mfa_context* mfa                      = nullptr;  // FP16 MFA attention (no Neural Accelerators)
+        bool mfa_fp32                              = false;
 
         ~Kernels() {
             [gather_f32_f16 release];
@@ -40,6 +54,8 @@ namespace sd_metal_attention {
             [gather_f16_f32 release];
             if (nnc)
                 nnck_context_destroy(nnc);
+            if (mfa)
+                nnck_mfa_context_destroy(mfa);
         }
     };
 
@@ -317,37 +333,151 @@ namespace sd_metal_attention {
         return e.kernels->submit(context->backend, encode, &e);
     }
 
-}  // namespace sd_metal_attention
+    // ---- FP16 Metal FlashAttention for GPUs without Neural Accelerators ----
 
-void sd_ggml_register_metal_attention(ggml_backend_dev_t device) {
-    using namespace sd_metal_attention;
-    const char* off = std::getenv("SD_METAL_NNC_ATTENTION");
-    if (off && std::strcmp(off, "0") == 0)
-        return;
-    auto reg        = ggml_backend_dev_backend_reg(device);
-    auto get_device = reinterpret_cast<ggml_ext_metal_device_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_device_v1"));
-    auto get_buffer = reinterpret_cast<ggml_ext_metal_buffer_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_buffer_v1"));
-    auto submit     = reinterpret_cast<ggml_ext_metal_submit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_submit_v1"));
-    if (!get_device || !get_buffer || !submit)
-        return;
-    @autoreleasepool {
-        id<MTLDevice> metal = (id<MTLDevice>)get_device(device);
-        if (!metal)
-            return;
-        auto kernels    = std::make_unique<Kernels>();
-        kernels->buffer = get_buffer;
-        kernels->submit = submit;
-        kernels->quantize_pv = !(off && std::strcmp(off, "qk") == 0);
-        kernels->nnc         = nnck_context_create(metal);
-        if (!kernels->nnc)
-            return;  // no Neural Accelerators
+    struct MfaShape {
+        nnck_mfa_attention_params params = {};
+        const ggml_tensor *q, *k, *v, *mask;
+        bool stage_q, stage_k, stage_v, stage_mask;
+        size_t q16, k16, v16, m16, mfa;  // workspace offsets
+        size_t mfa_bytes, total;
+    };
+
+    // Takes the node when MFA can compute it as ggml defines it: no sinks,
+    // ALiBi or soft-capping, one mask for all heads, K and V of the same
+    // shape, Q heads a multiple of the K/V heads. The pipelines are built here
+    // (cached per shape), so a shape whose pipelines fail stays with ggml.
+    static bool describe_mfa(const Kernels* kernels, const ggml_tensor* node, MfaShape* s) {
+        if (!kernels->mfa || node->op != GGML_OP_FLASH_ATTN_EXT)
+            return false;
+        const auto *q = node->src[0], *k = node->src[1], *v = node->src[2], *mask = node->src[3];
+        auto io_type  = [](const ggml_tensor* t) { return t && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16); };
+        if (!io_type(q) || !io_type(k) || !io_type(v) || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
+            node->src[4] || node->src[5] || param(node, 1) != 0.0f || param(node, 2) != 0.0f ||
+            q->nb[0] != ggml_type_size(q->type) || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type) ||
+            k->ne[0] != q->ne[0] || v->ne[0] != q->ne[0] || !ggml_are_same_shape(k, v) ||
+            q->ne[3] != k->ne[3] || k->ne[2] < 1 || q->ne[2] % k->ne[2] ||
+            q->ne[1] > INT_MAX || k->ne[1] > INT_MAX || q->ne[3] > 65535)
+            return false;
+        if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1] || mask->ne[2] != 1 ||
+                     (mask->ne[3] != 1 && mask->ne[3] != q->ne[3]) || mask->nb[0] != 2))
+            return false;
+        auto& p              = s->params;
+        p.R                  = uint32_t(q->ne[1]);
+        p.C                  = uint32_t(k->ne[1]);
+        p.D                  = uint32_t(q->ne[0]);
+        p.Hq                 = uint32_t(q->ne[2]);
+        p.Hk                 = uint32_t(k->ne[2]);
+        p.batch              = uint32_t(q->ne[3]);
+        p.scale              = param(node, 0);
+        p.masked             = mask != nullptr;
+        p.fp32_intermediates = kernels->mfa_fp32 ? 1 : 0;
+        p.mask_batches       = mask ? uint32_t(mask->ne[3]) : 0;
+        s->q = q, s->k = k, s->v = v, s->mask = mask;
+        s->mfa_bytes = nnck_mfa_attention_prepare(kernels->mfa, &p);
+        if (!s->mfa_bytes)
+            return false;
+        s->stage_q    = !row_major_f16(q, 1);
+        s->stage_k    = !row_major_f16(k, 1);
+        s->stage_v    = !row_major_f16(v, 1);
+        s->stage_mask = mask && !(mask->ne[1] == q->ne[1] && size_t(mask->nb[1]) == size_t(mask->ne[0]) * 2 &&
+                                  size_t(mask->nb[3]) == size_t(mask->ne[0]) * mask->ne[1] * 2);
+        const size_t q_bytes = size_t(p.batch) * p.R * p.Hq * p.D * 2, kv_bytes = size_t(p.batch) * p.C * p.Hk * p.D * 2;
+        size_t offset        = 0;
+        auto reserve         = [&](size_t bytes) { const size_t at = offset; offset += aligned(bytes); return at; };
+        s->q16   = s->stage_q ? reserve(q_bytes) : 0;
+        s->k16   = s->stage_k ? reserve(kv_bytes) : 0;
+        s->v16   = s->stage_v ? reserve(kv_bytes) : 0;
+        s->m16   = s->stage_mask ? reserve(size_t(p.mask_batches) * p.R * p.C * 2) : 0;
+        s->mfa   = reserve(s->mfa_bytes);
+        s->total = offset;
+        return true;
+    }
+
+    static bool mfa_supports(ggml_backend_dev_t, const ggml_tensor* node, void* user_data) {
+        MfaShape s;
+        return describe_mfa(static_cast<Kernels*>(user_data), node, &s);
+    }
+
+    // Queries from 1024 tokens up: measured 1.4-2x faster than ggml's kernel on an
+    // M5 with the Neural Accelerators switched off (Qwen Image 2.1 at 512 and 1024,
+    // SDXL self and cross attention at 1024). Shorter queries (text encoders,
+    // small UNet levels) keep ggml's kernel. Own threshold, 2026-12-12.
+    static bool mfa_preferred(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+        return node->src[0]->ne[1] >= 1024;
+    }
+
+    static ggml_status mfa_prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void* user_data) {
+        MfaShape s;
+        if (!describe_mfa(static_cast<Kernels*>(user_data), nodes[0], &s))
+            return GGML_STATUS_FAILED;
+        *bytes = s.total;
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static ggml_status mfa_encode(void* command_buffer, void* user_data) {
+        auto& e       = *static_cast<Execution*>(user_data);
+        auto* kernels = e.kernels;
+        MfaShape s;
+        if (!describe_mfa(kernels, e.node, &s))
+            return GGML_STATUS_FAILED;
+        ggml_ext_metal_buffer q, k, v, mask = {}, dst, workspace;
+        if (!bind_tensor(kernels, s.q, q) || !bind_tensor(kernels, s.k, k) || !bind_tensor(kernels, s.v, v) ||
+            !bind_tensor(kernels, e.node, dst) || (s.mask && !bind_tensor(kernels, s.mask, mask)) ||
+            !e.context->workspace || !kernels->buffer(e.context->workspace, 0, s.total, &workspace))
+            return GGML_STATUS_FAILED;
+        auto at = [&](size_t offset) {
+            ggml_ext_metal_buffer b = workspace;
+            b.offset += offset;
+            return b;
+        };
+        id<MTLCommandBuffer> command = (id<MTLCommandBuffer>)command_buffer;
+        sd_metal_timing::observe(command, sd_metal_timing::ATTENTION);
+        if (s.stage_q || s.stage_k || s.stage_v || s.stage_mask) {
+            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+            auto f16_from = [&](const ggml_tensor* t) { return t->type == GGML_TYPE_F32 ? kernels->gather_f32_f16 : kernels->gather_f16_f16; };
+            if (s.stage_q)
+                gather(encoder, f16_from(s.q), q, at(s.q16), rows_before_heads(s.q, s.q->ne[1]));
+            if (s.stage_k)
+                gather(encoder, f16_from(s.k), k, at(s.k16), rows_before_heads(s.k, s.k->ne[1]));
+            if (s.stage_v)
+                gather(encoder, f16_from(s.v), v, at(s.v16), rows_before_heads(s.v, s.v->ne[1]));
+            if (s.stage_mask)
+                gather(encoder, kernels->gather_f16_f16, mask, at(s.m16), rows_before_heads(s.mask, s.q->ne[1]));
+            [encoder endEncoding];
+        }
+        // O: [batch][R][Hq][D] in F32 is the contiguous F32 output of
+        // FLASH_ATTN_EXT ([D, Hq, R, batch] in ggml order): written in place.
+        auto nnc_buffer = [](const ggml_ext_metal_buffer& b) { return nnck_buffer{b.buffer, b.offset}; };
+        const nnck_buffer nq = nnc_buffer(s.stage_q ? at(s.q16) : q), nk = nnc_buffer(s.stage_k ? at(s.k16) : k),
+                          nv = nnc_buffer(s.stage_v ? at(s.v16) : v), no = nnc_buffer(dst),
+                          nm = nnc_buffer(s.stage_mask ? at(s.m16) : mask), scratch = nnc_buffer(at(s.mfa));
+        if (!nnck_mfa_attention_encode(kernels->mfa, &s.params, command_buffer, &nq, &nk, &nv, &no, s.mask ? &nm : nullptr, &scratch,
+                                       s.mfa_bytes)) {
+            NSLog(@"sd.cpp Metal MFA attention failed: %s", nnck_mfa_context_last_error(kernels->mfa));
+            return GGML_STATUS_FAILED;
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    static ggml_status mfa_execute(const ggml_ext_execution_context* context, ggml_tensor* const* nodes, int, void*, void* user_data) {
+        Execution e = {context, nodes[0], static_cast<Kernels*>(user_data)};
+        return e.kernels->submit(context->backend, mfa_encode, &e);
+    }
+
+    // The staging gathers of attention.metal, shared by both kernels.
+    static std::unique_ptr<Kernels> make_kernels(id<MTLDevice> metal, ggml_ext_metal_buffer_fn get_buffer, ggml_ext_metal_submit_fn submit,
+                                                 const char* who) {
+        auto kernels               = std::make_unique<Kernels>();
+        kernels->buffer            = get_buffer;
+        kernels->submit            = submit;
         MTLCompileOptions* options = [[MTLCompileOptions alloc] init];
         NSError* error             = nil;
         id<MTLLibrary> library     = [metal newLibraryWithSource:[NSString stringWithUTF8String:sd_metal_attention_source] options:options error:&error];
         [options release];
         if (!library) {
-            NSLog(@"sd.cpp Metal nnc attention: staging kernels failed to compile: %@", error);
-            return;
+            NSLog(@"sd.cpp Metal %s attention: staging kernels failed to compile: %@", who, error);
+            return nullptr;
         }
         auto pipeline = [&](NSString* name) {
             id<MTLFunction> function           = [library newFunctionWithName:name];
@@ -361,9 +491,70 @@ void sd_ggml_register_metal_attention(ggml_backend_dev_t device) {
         [library release];
         if (!kernels->gather_f32_f16 || !kernels->gather_f16_f16 || !kernels->gather_f16_f32 ||
             kernels->gather_f32_f16.maxTotalThreadsPerThreadgroup < 256) {
-            NSLog(@"sd.cpp Metal nnc attention: staging pipelines unavailable: %@", error);
+            NSLog(@"sd.cpp Metal %s attention: staging pipelines unavailable: %@", who, error);
+            return nullptr;
+        }
+        return kernels;
+    }
+
+    static std::vector<std::unique_ptr<Kernels>>& registrations() {
+        static std::vector<std::unique_ptr<Kernels>> list;
+        return list;
+    }
+
+    // SD_METAL_MFA_ATTENTION: unset = only on GPUs without Neural Accelerators,
+    // 0 = off, 1 = on every GPU from Apple7 (on an M5 below the INT8 attention).
+    static void register_mfa(ggml_backend_dev_t device, id<MTLDevice> metal, ggml_ext_metal_buffer_fn get_buffer,
+                             ggml_ext_metal_submit_fn submit) {
+        const char* mode = std::getenv("SD_METAL_MFA_ATTENTION");
+        if (mode && std::strcmp(mode, "0") == 0)
+            return;
+        const bool forced = mode && std::strcmp(mode, "1") == 0;
+        // ccv_nnc_mfa_has_neural_accelerators: only GPU family Apple10 has them.
+        const bool neural_accelerators = [metal supportsFamily:(MTLGPUFamily)1010];
+        if (neural_accelerators && !forced)
+            return;
+        auto kernels = make_kernels(metal, get_buffer, submit, "MFA");
+        if (!kernels)
+            return;
+        kernels->mfa = nnck_mfa_context_create(metal);
+        if (!kernels->mfa)
+            return;  // below Apple7
+        const char* f32    = std::getenv("SD_METAL_MFA_ATTENTION_F32");
+        kernels->mfa_fp32  = f32 && std::strcmp(f32, "0") != 0;
+        NSLog(@"sd.cpp Metal attention: using nnc FP16 Metal FlashAttention for FLASH_ATTN_EXT (%s intermediates%s)",
+              kernels->mfa_fp32 ? "FP32" : "FP16", neural_accelerators ? ", beside the Neural Accelerators" : "");
+        ggml_ext_kernel_desc desc = {};
+        desc.abi_version          = GGML_EXT_ABI_VERSION;
+        desc.name                 = "sd.nnc_mfa_attention.metal.v1";
+        desc.op                   = GGML_OP_FLASH_ATTN_EXT;
+        desc.priority             = 150;  // below the INT8 attention (200)
+        desc.supports             = mfa_supports;
+        desc.preferred            = mfa_preferred;
+        desc.prepare              = mfa_prepare;
+        desc.destroy              = [](void*, void*) {};
+        desc.execute              = mfa_execute;
+        desc.user_data            = kernels.get();
+        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        registrations().push_back(std::move(kernels));
+    }
+
+    // The INT8 attention on the Neural Accelerators (GPU family Apple10).
+    static void register_nnc(ggml_backend_dev_t device, id<MTLDevice> metal, ggml_ext_metal_buffer_fn get_buffer,
+                             ggml_ext_metal_submit_fn submit) {
+        const char* off = std::getenv("SD_METAL_NNC_ATTENTION");
+        if (off && std::strcmp(off, "0") == 0)
+            return;
+        nnck_context* nnc = nnck_context_create(metal);
+        if (!nnc)
+            return;  // no Neural Accelerators
+        auto kernels = make_kernels(metal, get_buffer, submit, "nnc");
+        if (!kernels) {
+            nnck_context_destroy(nnc);
             return;
         }
+        kernels->nnc         = nnc;
+        kernels->quantize_pv = !(off && std::strcmp(off, "qk") == 0);
         NSLog(@"sd.cpp Metal attention: using nnc INT8 attention on the Neural Accelerators for FLASH_ATTN_EXT (%s)",
               kernels->quantize_pv ? "Q, K, P and V in INT8" : "Q and K in INT8, P and V in FP16");
         ggml_ext_kernel_desc desc = {};
@@ -390,7 +581,24 @@ void sd_ggml_register_metal_attention(ggml_backend_dev_t device) {
             fused.execute   = quantize_execute;
             GGML_ASSERT(ggml_ext_register_kernel(device, &fused));
         }
-        static std::vector<std::unique_ptr<Kernels>> registrations;
-        registrations.push_back(std::move(kernels));
+        registrations().push_back(std::move(kernels));
+    }
+
+}  // namespace sd_metal_attention
+
+void sd_ggml_register_metal_attention(ggml_backend_dev_t device) {
+    using namespace sd_metal_attention;
+    auto reg        = ggml_backend_dev_backend_reg(device);
+    auto get_device = reinterpret_cast<ggml_ext_metal_device_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_device_v1"));
+    auto get_buffer = reinterpret_cast<ggml_ext_metal_buffer_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_buffer_v1"));
+    auto submit     = reinterpret_cast<ggml_ext_metal_submit_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_metal_submit_v1"));
+    if (!get_device || !get_buffer || !submit)
+        return;
+    @autoreleasepool {
+        id<MTLDevice> metal = (id<MTLDevice>)get_device(device);
+        if (!metal)
+            return;
+        register_nnc(device, metal, get_buffer, submit);
+        register_mfa(device, metal, get_buffer, submit);
     }
 }

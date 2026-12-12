@@ -133,6 +133,50 @@ int nnck_attention_encode(nnck_context* context, const nnck_attention_params* pa
                           const nnck_buffer* q, const nnck_buffer* k, const nnck_buffer* v, const nnck_buffer* o,
                           const nnck_buffer* mask, const nnck_buffer* scratch, size_t scratch_bytes);
 
+// ---- Metal FlashAttention without Neural Accelerators ----
+//
+// ccv's AttentionKernel (forward, not causal), the kernel Draw Things runs on
+// GPUs without Neural Accelerators. ccv's AttentionDescriptor picks the tiles
+// by GPU family: Apple9 (M3, M4; the M5 belongs to it as well) gets the Apple9
+// table, Apple7 and Apple8 (M1, M2) the table with asynchronous loads. This
+// context is separate from nnck_context and works on every GPU from Apple7 on,
+// Apple10 included (for comparisons); the caller decides where to use it.
+typedef struct nnck_mfa_context nnck_mfa_context;
+
+// NULL unless the GPU belongs to family Apple7 or later (ccv's requirement for MFA).
+nnck_mfa_context* nnck_mfa_context_create(void* mtl_device);
+void nnck_mfa_context_destroy(nnck_mfa_context* context);
+// The last refusal or failure; the text stays valid until the next call on the same thread.
+const char* nnck_mfa_context_last_error(const nnck_mfa_context* context);
+
+// softmax(scale * Q K^T + mask) V. Layouts (row-major): Q [batch][R][Hq][D] in
+// FP16, K and V [batch][C][Hk][D] in FP16, O [batch][R][Hq][D] in FP32 (MFA
+// writes O in FP32 for FP16 inputs), mask [mask_batches][R][C] in FP16
+// (additive, values <= -32752 count as masked). Head h of Q reads head
+// h / (Hq / Hk) of K and V.
+typedef struct {
+    uint32_t R, C, D, Hq, Hk, batch;
+    float scale;
+    uint8_t masked;
+    // Keep S and P in FP32 (ccv's `upcast`); 0 keeps them in FP16 as Draw
+    // Things does by default.
+    uint8_t fp32_intermediates;
+    uint32_t mask_batches;
+} nnck_mfa_attention_params;
+
+// Builds the pipelines of params (cached per shape) and returns the scratch
+// bytes nnck_mfa_attention_encode needs (log-sum-exp, block mask); 0 if the
+// shape is refused or the pipelines failed to build (reason in
+// nnck_mfa_context_last_error). Later calls with the same params are cache hits.
+size_t nnck_mfa_attention_prepare(nnck_mfa_context* context, const nnck_mfa_attention_params* params);
+
+// Encodes the attention into command_buffer (id<MTLCommandBuffer>) as one
+// compute encoder. Returns 1, or 0 without encoding anything (reason in
+// nnck_mfa_context_last_error). mask may be NULL unless params->masked.
+int nnck_mfa_attention_encode(nnck_mfa_context* context, const nnck_mfa_attention_params* params, void* command_buffer,
+                              const nnck_buffer* q, const nnck_buffer* k, const nnck_buffer* v, const nnck_buffer* o,
+                              const nnck_buffer* mask, const nnck_buffer* scratch, size_t scratch_bytes);
+
 #ifdef __cplusplus
 }
 #endif

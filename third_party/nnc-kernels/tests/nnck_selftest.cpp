@@ -9,6 +9,10 @@
 // 2. Quantized attention: the generator builds and compiles the forward
 //    pipelines for the attention shape of Qwen Image 2.1 at 1024x1024.
 // 3. Optional timing (--time N): median GPU time of the matmul dispatch.
+// 4. FP16 Metal FlashAttention (any Apple7+ GPU, also without Neural
+//    Accelerators): small shapes with grouped heads, a batch, an additive mask
+//    with fully masked blocks, FP16 and FP32 intermediates, against a double
+//    precision CPU reference.
 //
 // Usage: nnck_selftest [--time N] [--shapes all|small]
 #include "nnc_kernels.h"
@@ -271,6 +275,148 @@ namespace {
         return recorded && refused;
     }
 
+    uint16_t to_half(float f) {
+        __fp16 h = (__fp16)f;
+        uint16_t r;
+        std::memcpy(&r, &h, 2);
+        return r;
+    }
+
+    float from_half(uint16_t x) {
+        __fp16 h;
+        std::memcpy(&h, &x, 2);
+        return (float)h;
+    }
+
+    struct MfaCase {
+        const char* name;
+        nnck_mfa_attention_params p;
+    };
+
+    // Runs one MFA attention case and returns the largest error relative to the
+    // largest reference value. Layouts as nnc_kernels.h: Q [batch][R][Hq][D],
+    // K and V [batch][C][Hk][D] FP16, O [batch][R][Hq][D] FP32, mask
+    // [mask_batches][R][C] FP16 (additive; -inf removes a key).
+    double run_mfa(MTL::Device* device, MTL::CommandQueue* queue, nnck_mfa_context* context, const nnck_mfa_attention_params& p) {
+        const size_t qn = size_t(p.batch) * p.R * p.Hq * p.D, kn = size_t(p.batch) * p.C * p.Hk * p.D;
+        const size_t mn = p.masked ? size_t(p.mask_batches) * p.R * p.C : 1;
+        std::mt19937 rng(1234);
+        std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+        std::vector<uint16_t> q(qn), k(kn), v(kn), m(mn, 0);
+        for (auto& x : q) x = to_half(uni(rng));
+        for (auto& x : k) x = to_half(uni(rng));
+        for (auto& x : v) x = to_half(uni(rng));
+        if (p.masked)
+            for (uint32_t b = 0; b < p.mask_batches; ++b)
+                for (uint32_t r = 0; r < p.R; ++r)
+                    for (uint32_t c = 0; c < p.C; ++c) {
+                        // Keys from 160 on removed for the first 64 rows of batch 0
+                        // (whole blocks skipped), every seventh key removed in
+                        // batch 1, a small additive bias elsewhere. Key 0 stays.
+                        float value = 0.25f * uni(rng);
+                        if ((b == 0 && r < 64 && c >= 160) || (b == 1 && c % 7 == 3))
+                            value = -INFINITY;
+                        m[(size_t(b) * p.R + r) * p.C + c] = to_half(value);
+                    }
+        const size_t scratch_bytes = nnck_mfa_attention_prepare(context, &p);
+        if (!scratch_bytes) {
+            printf("  refused: %s\n", nnck_mfa_context_last_error(context));
+            return INFINITY;
+        }
+        auto* bq = device->newBuffer(q.data(), q.size() * 2, MTL::ResourceStorageModeShared);
+        auto* bk = device->newBuffer(k.data(), k.size() * 2, MTL::ResourceStorageModeShared);
+        auto* bv = device->newBuffer(v.data(), v.size() * 2, MTL::ResourceStorageModeShared);
+        auto* bm = device->newBuffer(m.data(), m.size() * 2, MTL::ResourceStorageModeShared);
+        auto* bo = device->newBuffer(qn * 4, MTL::ResourceStorageModeShared);
+        auto* bs = device->newBuffer(scratch_bytes, MTL::ResourceStorageModePrivate);
+        nnck_buffer Q = {bq, 0}, K = {bk, 0}, V = {bv, 0}, O = {bo, 0}, M = {bm, 0}, S = {bs, 0};
+        auto* command = queue->commandBuffer();
+        const int ok  = nnck_mfa_attention_encode(context, &p, command, &Q, &K, &V, &O, &M, &S, scratch_bytes);
+        command->commit();
+        command->waitUntilCompleted();
+        double worst = INFINITY;
+        if (ok && command->status() == MTL::CommandBufferStatusCompleted) {
+            const float* o = static_cast<const float*>(bo->contents());
+            const uint32_t ratio = p.Hq / p.Hk;
+            double maxerr = 0, maxref = 0;
+            std::vector<double> w(p.C);
+            for (uint32_t b = 0; b < p.batch; ++b)
+                for (uint32_t r = 0; r < p.R; ++r)
+                    for (uint32_t h = 0; h < p.Hq; ++h) {
+                        const uint32_t hk = h / ratio;
+                        const uint16_t* qr = &q[((size_t(b) * p.R + r) * p.Hq + h) * p.D];
+                        double top = -INFINITY, sum = 0;
+                        for (uint32_t c = 0; c < p.C; ++c) {
+                            const uint16_t* kr = &k[((size_t(b) * p.C + c) * p.Hk + hk) * p.D];
+                            double dot = 0;
+                            for (uint32_t e = 0; e < p.D; ++e)
+                                dot += double(from_half(qr[e])) * from_half(kr[e]);
+                            dot *= p.scale;
+                            if (p.masked)
+                                dot += from_half(m[((size_t(p.mask_batches > 1 ? b : 0) * p.R + r) * p.C + c)]);
+                            w[c] = dot;
+                            top  = std::max(top, dot);
+                        }
+                        for (uint32_t c = 0; c < p.C; ++c) {
+                            w[c] = std::isinf(w[c]) ? 0 : std::exp(w[c] - top);
+                            sum += w[c];
+                        }
+                        for (uint32_t e = 0; e < p.D; ++e) {
+                            double ref = 0;
+                            for (uint32_t c = 0; c < p.C; ++c)
+                                ref += w[c] * from_half(v[((size_t(b) * p.C + c) * p.Hk + hk) * p.D + e]);
+                            ref /= sum;
+                            double got = o[((size_t(b) * p.R + r) * p.Hq + h) * p.D + e];
+                            if (!std::isfinite(got))
+                                got = 1e30;
+                            maxerr = std::max(maxerr, std::fabs(got - ref));
+                            maxref = std::max(maxref, std::fabs(ref));
+                        }
+                    }
+            worst = maxerr / std::max(maxref, 1e-12);
+        } else {
+            printf("  encode or command failed: %s\n", ok ? "command buffer error" : nnck_mfa_context_last_error(context));
+        }
+        bq->release(); bk->release(); bv->release(); bm->release(); bo->release(); bs->release();
+        return worst;
+    }
+
+    int mfa_attention_checks(MTL::Device* device) {
+        nnck_mfa_context* context = nnck_mfa_context_create(device);
+        if (!context) {
+            printf("SKIP mfa attention: %s is below Apple7\n", device->name()->utf8String());
+            return 0;
+        }
+        auto* queue = device->newCommandQueue();
+        // R, C, D, Hq, Hk, batch, scale, masked, fp32 intermediates, mask batches
+        const MfaCase cases[] = {
+            {"cross R=200 C=77 D=64 H=4", {200, 77, 64, 4, 4, 1, 0.125f, 0, 0, 1}},
+            {"self R=333 C=333 D=128 Hq=4 Hk=2", {333, 333, 128, 4, 2, 1, 0.08838835f, 0, 0, 1}},
+            {"masked R=130 C=300 D=64 H=2 batch=2 one mask", {130, 300, 64, 2, 2, 2, 0.125f, 1, 0, 1}},
+            {"masked R=130 C=300 D=64 H=2 batch=2 mask per batch", {130, 300, 64, 2, 2, 2, 0.125f, 1, 0, 2}},
+            {"masked FP32 intermediates R=130 C=300 D=80 H=2 batch=2", {130, 300, 80, 2, 2, 2, 0.1118034f, 1, 1, 2}},
+            {"FP32 intermediates R=200 C=77 D=64 H=4", {200, 77, 64, 4, 4, 1, 0.125f, 0, 1, 1}},
+        };
+        int failures = 0;
+        for (const auto& c : cases) {
+            // FP16 S and P: about 6e-4 measured on the bench shapes; FP32: about 2e-6.
+            const double limit = c.p.fp32_intermediates ? 1e-4 : 4e-3;
+            const double err   = run_mfa(device, queue, context, c.p);
+            const bool ok      = err <= limit;
+            printf("mfa attention %s: relative error %.2e (limit %.0e) %s\n", c.name, err, limit, ok ? "ok" : "FAIL");
+            if (!ok)
+                ++failures;
+        }
+        nnck_mfa_attention_params bad = {64, 64, 512, 1, 1, 1, 0.1f, 0, 0, 1};
+        const bool refused = nnck_mfa_attention_prepare(context, &bad) == 0;
+        printf("mfa attention refuses D=512: %s (%s)\n", refused ? "yes" : "no", nnck_mfa_context_last_error(context));
+        if (!refused)
+            ++failures;
+        queue->release();
+        nnck_mfa_context_destroy(context);
+        return failures;
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -288,10 +434,12 @@ int main(int argc, char** argv) {
         printf("no Metal device\n");
         return 2;
     }
-    nnck_context* context = nnck_context_create(device);
+    const int mfa_failures = mfa_attention_checks(device);
+    nnck_context* context  = nnck_context_create(device);
     if (!context) {
-        printf("SKIP: %s has no Neural Accelerators\n", device->name()->utf8String());
-        return 0;
+        printf("SKIP int8 kernels: %s has no Neural Accelerators\n", device->name()->utf8String());
+        printf("%s: %d failure(s)\n", mfa_failures ? "FAIL" : "PASS", mfa_failures);
+        return mfa_failures ? 1 : 0;
     }
     printf("device %s, %u GPU cores\n", device->name()->utf8String(), nnck_context_core_count(context));
     auto* queue = device->newCommandQueue();
@@ -301,7 +449,7 @@ int main(int argc, char** argv) {
                                  {333, 3072, 768, false}, {1, 24576, 4096, true}};
     if (small)
         shapes = {{333, 3072, 768, false}, {1, 24576, 4096, true}};
-    int failures = 0;
+    int failures = mfa_failures;
     for (const auto& s : shapes) {
         for (int h = 0; h < 2; ++h) {
             printf("int8 matmul M=%u N=%u K=%u bias=%d hadamard256=%d\n", s.M, s.N, s.K, int(s.bias), h);
