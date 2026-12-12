@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: vae-decode-check --vae <file> [--width N] [--height N] (multiples of 16)\n");
         return 2;
     }
-    sd_set_log_callback(log_cb, nullptr);
+    sd_set_log_callback(log_cb, nullptr, false);
 
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
     auto manager = std::make_shared<ModelManager>();
     auto vae     = std::make_shared<WAN::WanVAERunner>(backend, loader.get_tensor_storage_map(), "first_stage_model", false,
                                                        VERSION_QWEN_IMAGE_2_1, manager);
-    vae->set_flash_attention_enabled(true);
+    vae->set_attention_type(SDAttentionType::FLASH);
     if (!manager->set_loader(loader) ||
         !manager->register_runner_params(ModelComponent::VAE, *vae, ModelManager::ResidencyMode::ParamBackend, backend, backend) ||
         !manager->validate_registered_tensors()) {
