@@ -33,12 +33,20 @@ struct TensorExportInfo {
     // ConvRot (regular Hadamard, groups of `convrot_group` input features) when the
     // input width allows it. Format: docs/guides/int8_convrot.md.
     int convrot_group = 0;
+    // With GGML_TYPE_I8: write ComfyUI `asym_w4a8_int8` instead (packed 4-bit codes, codebook,
+    // per-channel and per-group scales, five tensors per weight). Format and recipe:
+    // docs/guides/int8_convrot.md, "Writing W4A8 with -M convert".
+    bool w4a8         = false;
     size_t plan_index = 0;
 
     bool is_int8() const { return type == GGML_TYPE_I8; }
 };
 
 static constexpr int INT8_CONVROT_GROUP = 256;
+// W4A8 needs the input width divisible by the rotation group and an output width that fills
+// a few tiles of the kernels; narrower layers stay INT8 (as comfy-model-tools does).
+static constexpr int W4A8_GROUP        = 16;
+static constexpr int64_t W4A8_MIN_ROWS = 64;
 
 // --type i8 (alias int8_convrot) picks the linear weights inside the repeated
 // transformer blocks, as ComfyUI's INT8 ConvRot checkpoints and the comfy-quants
@@ -69,9 +77,14 @@ struct TensorExportJob {
 static ggml_type get_export_tensor_type(ModelLoader& model_loader,
                                         const TensorStorage& tensor_storage,
                                         ggml_type type,
-                                        const TensorTypeRules& tensor_type_rules) {
+                                        const TensorTypeRules& tensor_type_rules,
+                                        bool default_w4a8 = false,
+                                        bool* as_w4a8     = nullptr) {
     const std::string& name = tensor_storage.name;
     ggml_type tensor_type   = tensor_storage.type;
+    if (as_w4a8 != nullptr) {
+        *as_w4a8 = false;
+    }
     ggml_type dst_type      = type;
     bool explicit_rule      = false;
 
@@ -86,7 +99,13 @@ static ggml_type get_export_tensor_type(ModelLoader& model_loader,
 
     if (dst_type == GGML_TYPE_I8) {
         const bool convertible = explicit_rule || model_loader.tensor_should_be_converted(tensor_storage, GGML_TYPE_F16);
-        return convertible && int8_export_eligible(tensor_storage, explicit_rule) ? GGML_TYPE_I8 : tensor_storage.type;
+        const bool selected    = convertible && int8_export_eligible(tensor_storage, explicit_rule);
+        if (selected && as_w4a8 != nullptr) {
+            // Only the default type picks W4A8; a `<regex>=i8` rule asks for INT8 explicitly.
+            *as_w4a8 = default_w4a8 && !explicit_rule && tensor_storage.ne[0] % INT8_CONVROT_GROUP == 0 &&
+                       tensor_storage.ne[1] >= W4A8_MIN_ROWS;
+        }
+        return selected ? GGML_TYPE_I8 : tensor_storage.type;
     }
 
     if (model_loader.tensor_should_be_converted(tensor_storage, dst_type)) {
@@ -98,10 +117,19 @@ static ggml_type get_export_tensor_type(ModelLoader& model_loader,
 
 // ComfyUI's tensor-type rules name INT8 ConvRot `int8_convrot`; ggml's name is `i8`.
 // Neither has a ggml to_float trait, so parse_tensor_type_rules would drop them.
-static TensorTypeRules parse_export_tensor_type_rules(const std::string& tensor_type_rules) {
+//
+// The item `=w4a8` (empty pattern) is not a rule: sd-cli appends it for `--type w4a8` (alias
+// asym_w4a8_int8), and it turns the default type from INT8 into W4A8 (`*default_w4a8`).
+static TensorTypeRules parse_export_tensor_type_rules(const std::string& tensor_type_rules, bool* default_w4a8 = nullptr) {
     TensorTypeRules result;
     std::string others;
     for (const auto& item : split_string(tensor_type_rules, ',')) {
+        if (item == "=w4a8") {
+            if (default_w4a8 != nullptr) {
+                *default_w4a8 = true;
+            }
+            continue;
+        }
         const auto pos = item.find('=');
         if (pos != std::string::npos && (item.substr(pos + 1) == "i8" || item.substr(pos + 1) == "int8_convrot")) {
             // Keep the rule order: the first matching rule wins.
@@ -123,6 +151,7 @@ static TensorTypeRules parse_export_tensor_type_rules(const std::string& tensor_
 static bool collect_tensors_for_export(ModelLoader& model_loader,
                                        ggml_type type,
                                        const TensorTypeRules& tensor_type_rules,
+                                       bool default_w4a8,
                                        std::vector<TensorExportInfo>& tensors) {
     tensors.clear();
     tensors.reserve(model_loader.get_tensor_storage_map().size());
@@ -130,21 +159,26 @@ static bool collect_tensors_for_export(ModelLoader& model_loader,
         const TensorStorage& tensor_storage = kv.second;
         TensorExportInfo info;
         info.storage = tensor_storage;
-        info.type    = get_export_tensor_type(model_loader, tensor_storage, type, tensor_type_rules);
+        info.type    = get_export_tensor_type(model_loader, tensor_storage, type, tensor_type_rules, default_w4a8, &info.w4a8);
         if (info.is_int8() && tensor_storage.ne[0] % INT8_CONVROT_GROUP == 0) {
             info.convrot_group = INT8_CONVROT_GROUP;
         }
         tensors.push_back(std::move(info));
     }
-    size_t int8_count = 0, convrot_count = 0;
+    size_t int8_count = 0, convrot_count = 0, w4a8_count = 0;
     for (const auto& info : tensors) {
-        int8_count += info.is_int8() ? 1 : 0;
-        convrot_count += info.convrot_group != 0 ? 1 : 0;
+        int8_count += info.is_int8() && !info.w4a8 ? 1 : 0;
+        convrot_count += info.convrot_group != 0 && !info.w4a8 ? 1 : 0;
+        w4a8_count += info.w4a8 ? 1 : 0;
     }
     LOG_INFO("collected %zu tensors for export", tensors.size());
     if (int8_count > 0) {
         LOG_INFO("INT8 tensorwise: %zu linear weights, %zu of them with ConvRot H%d",
                  int8_count, convrot_count, INT8_CONVROT_GROUP);
+    }
+    if (w4a8_count > 0) {
+        LOG_INFO("W4A8 (asym_w4a8_int8): %zu linear weights with ConvRot H%d, group size %d",
+                 w4a8_count, INT8_CONVROT_GROUP, W4A8_GROUP);
     }
     return true;
 }
@@ -206,6 +240,161 @@ static bool quantize_int8_rows(float* values,
     return true;
 }
 
+// The marker as comfy-model-tools writes it for W4A8 (json.dumps defaults, insertion order).
+static std::string w4a8_marker_json() {
+    return "{\"format\": \"asym_w4a8_int8\", \"group_size\": 16, \"convrot\": true, \"convrot_groupsize\": " +
+           std::to_string(INT8_CONVROT_GROUP) + "}";
+}
+
+// Lloyd-Max codebook of 16 levels for a group-normalized Gaussian: the frozen table of
+// comfy-kitchen (Apache-2.0, comfy_kitchen/tensor/w4a8_packed.py), which the ComfyUI W4A8
+// checkpoints carry in `weight_codebook`. Ascending, as the assignment needs.
+static const float W4A8_CODEBOOK[16] = {
+    -0.980602f, -0.794529f, -0.638165f, -0.500986f, -0.377321f, -0.263187f, -0.155210f, -0.050720f,
+    0.052541f, 0.156985f, 0.265284f, 0.379533f, 0.502636f, 0.638953f, 0.794876f, 0.980671f};
+
+// float -> float8_e4m3fn (bias 7, no infinity, 0x7f is NaN), round to nearest even.
+// Same result as ggml_fp32_to_f8_e4m3 (ggml-impl.h) for finite input, compared over 1M
+// log-uniform values plus edge cases; not used directly because ggml-impl.h is ggml's
+// private header (the fork only includes it under SD_GGML_GRAPH_COMPAT) and a build with
+// SD_USE_UPSTREAM_GGML has no F8 helpers.
+// Values the format cannot hold saturate to 448; the relative group scales are far below.
+static uint8_t float_to_e4m3fn(float value) {
+    const uint8_t sign = std::signbit(value) ? 0x80 : 0;
+    const float a      = std::fabs(value);
+    if (!(a > 0.f)) {
+        return sign;
+    }
+    if (a >= 448.f) {
+        return sign | 0x7e;
+    }
+    if (a < 0.015625f) {  // below 2^-6: subnormal, steps of 2^-9
+        return sign | static_cast<uint8_t>(std::nearbyint(a * 512.f));
+    }
+    int exponent;
+    const float fraction = std::frexp(a, &exponent);  // a = fraction * 2^exponent, fraction in [0.5, 1)
+    int e                = exponent - 1;               // a = (2 * fraction) * 2^e
+    int mantissa         = static_cast<int>(std::nearbyint((2.f * fraction - 1.f) * 8.f));
+    if (mantissa == 8) {
+        mantissa = 0;
+        e++;
+    }
+    const int bits = ((e + 7) << 3) | mantissa;
+    return sign | static_cast<uint8_t>(std::min(bits, 0x7e));
+}
+
+static float e4m3fn_to_float(uint8_t byte) {
+    const int e = (byte >> 3) & 15, m = byte & 7;
+    const float v = e == 0 ? std::ldexp(static_cast<float>(m), -9) : std::ldexp(8.f + m, e - 10);
+    return (byte & 0x80) ? -v : v;
+}
+
+// Index of the codebook level nearest to `value`; a tie goes to the lower index
+// (torch.searchsorted + neighbour compare, as comfy-kitchen assigns).
+static int nearest_level(const float* levels, float value) {
+    int lo_search = 0, hi_search = 16;
+    while (lo_search < hi_search) {
+        const int mid = (lo_search + hi_search) / 2;
+        if (levels[mid] < value) {
+            lo_search = mid + 1;
+        } else {
+            hi_search = mid;
+        }
+    }
+    const int lo = std::max(lo_search - 1, 0);
+    const int hi = std::min(lo_search, 15);
+    return std::fabs(value - levels[hi]) < std::fabs(value - levels[lo]) ? hi : lo;
+}
+
+struct W4A8LayerStats {
+    double error_sq = 0, norm_sq = 0;
+    // raw moments of the group-normalized weights, for the kurtosis check
+    double count = 0, m1 = 0, m2 = 0, m3 = 0, m4 = 0;
+};
+
+// W4A8 of one linear weight (`rows` x `width` F32, rotated in place by H`convrot_group`),
+// after comfy-kitchen's eager quantize_w4a8_int8_weight: per group of 16 the amax scale and
+// the nearest codebook level, two ALS refinements of the group scale, a per-row scale so the
+// largest decoded value is 127, the group scales relative to it stored as float8_e4m3fn, and
+// a final assignment against the INT8 levels the runtime will decode (round(codebook * s_rel)),
+// which cancels the coarse float8 rounding. Codes pack two per byte, even column low.
+static bool quantize_w4a8_rows(float* values,
+                               int64_t rows,
+                               int64_t width,
+                               int convrot_group,
+                               uint8_t* packed,
+                               uint8_t* s_rel,
+                               float* s_channel,
+                               W4A8LayerStats& stats) {
+    const int64_t groups = width / W4A8_GROUP;
+    std::vector<float> gscale(static_cast<size_t>(groups));
+    std::vector<uint8_t> index(static_cast<size_t>(width));
+    for (int64_t row = 0; row < rows; row++) {
+        float* w = values + row * width;
+        sd_ggml_rotate_convrot(w, width, convrot_group);
+        for (int64_t g = 0; g < groups; g++) {
+            const float* x = w + g * W4A8_GROUP;
+            uint8_t* q     = index.data() + g * W4A8_GROUP;
+            float amax     = 0.f;
+            for (int i = 0; i < W4A8_GROUP; i++) {
+                if (!std::isfinite(x[i])) {  // std::max would skip a NaN
+                    return false;
+                }
+                amax = std::max(amax, std::fabs(x[i]));
+            }
+            float scale = std::max(amax, 1e-8f);
+            for (int i = 0; i < W4A8_GROUP; i++) {
+                const double n = x[i] / scale;
+                stats.count += 1;
+                stats.m1 += n;
+                stats.m2 += n * n;
+                stats.m3 += n * n * n;
+                stats.m4 += n * n * n * n;
+                q[i] = static_cast<uint8_t>(nearest_level(W4A8_CODEBOOK, x[i] / scale));
+            }
+            for (int pass = 0; pass < 2; pass++) {
+                float num = 0.f, den = 0.f;
+                for (int i = 0; i < W4A8_GROUP; i++) {
+                    const float c = W4A8_CODEBOOK[q[i]];
+                    num += x[i] * c;
+                    den += c * c;
+                }
+                scale = std::max(num / std::max(den, 1e-8f), 1e-8f);
+                for (int i = 0; i < W4A8_GROUP; i++) {
+                    q[i] = static_cast<uint8_t>(nearest_level(W4A8_CODEBOOK, x[i] / scale));
+                }
+            }
+            gscale[g] = scale;
+        }
+        float decoded_max = 0.f;
+        for (int64_t i = 0; i < width; i++) {
+            decoded_max = std::max(decoded_max, std::fabs(W4A8_CODEBOOK[index[i]] * gscale[i / W4A8_GROUP]));
+        }
+        const float channel = std::max(decoded_max / 127.f, 1e-8f);
+        s_channel[row]      = channel;
+        for (int64_t g = 0; g < groups; g++) {
+            const uint8_t byte  = float_to_e4m3fn(gscale[g] / channel);
+            s_rel[row * groups + g] = byte;
+            const float relative = e4m3fn_to_float(byte);
+            float levels[16];
+            for (int c = 0; c < 16; c++) {
+                levels[c] = std::clamp(std::nearbyint(W4A8_CODEBOOK[c] * relative), -127.f, 127.f);
+            }
+            const float* x = w + g * W4A8_GROUP;
+            uint8_t* out   = packed + (row * groups + g) * (W4A8_GROUP / 2);
+            for (int i = 0; i < W4A8_GROUP; i += 2) {
+                const int lo = nearest_level(levels, x[i] / channel);
+                const int hi = nearest_level(levels, x[i + 1] / channel);
+                out[i / 2]   = static_cast<uint8_t>(lo | (hi << 4));
+                const double e0 = x[i] - levels[lo] * channel, e1 = x[i + 1] - levels[hi] * channel;
+                stats.error_sq += e0 * e0 + e1 * e1;
+                stats.norm_sq += static_cast<double>(x[i]) * x[i] + static_cast<double>(x[i + 1]) * x[i + 1];
+            }
+        }
+    }
+    return true;
+}
+
 static TensorWritePlan tensor_write_plan_from_export_info(const TensorExportInfo& info, const std::string& name) {
     TensorWritePlan plan;
     plan.name   = name;
@@ -230,6 +419,38 @@ static std::vector<TensorWritePlan> tensor_write_plans_from_export_infos(std::ve
             continue;
         }
         const std::string module = module_name_of_weight(name);
+        if (info.w4a8) {
+            // [out, in/2] bytes with two 4-bit codes each; the plan above is that I8 weight.
+            plans[info.plan_index].ne[0] = info.storage.ne[0] / 2;
+            TensorWritePlan codebook;
+            codebook.name   = module + ".weight_codebook";
+            codebook.type   = GGML_TYPE_F32;
+            codebook.n_dims = 1;
+            codebook.ne[0]  = 16;
+            plans.push_back(codebook);
+            TensorWritePlan s_channel;
+            s_channel.name   = module + ".weight_s_channel";
+            s_channel.type   = GGML_TYPE_F32;
+            s_channel.n_dims = 1;
+            s_channel.ne[0]  = info.storage.ne[1];
+            plans.push_back(s_channel);
+            TensorWritePlan s_rel;
+            s_rel.name              = module + ".weight_s_rel";
+            s_rel.type              = GGML_TYPE_I8;
+            s_rel.safetensors_dtype = "F8_E4M3";
+            s_rel.n_dims            = 2;
+            s_rel.ne[0]             = info.storage.ne[0] / W4A8_GROUP;
+            s_rel.ne[1]             = info.storage.ne[1];
+            plans.push_back(s_rel);
+            TensorWritePlan marker;
+            marker.name              = module + ".comfy_quant";
+            marker.type              = GGML_TYPE_I8;
+            marker.safetensors_dtype = "U8";
+            marker.n_dims            = 1;
+            marker.ne[0]             = static_cast<int64_t>(w4a8_marker_json().size());
+            plans.push_back(marker);
+            continue;
+        }
         TensorWritePlan scale;
         scale.name   = module + ".weight_scale";
         scale.type   = GGML_TYPE_F32;
@@ -362,6 +583,95 @@ static bool write_int8_export(const StreamingModelWriter& writer,
            writer.write_tensor(output, info.plan_index + 2, reinterpret_cast<const uint8_t*>(marker.data()), marker.size(), error);
 }
 
+// What each W4A8 layer cost: relative error in the rotated space (the rotation is
+// orthogonal, so it equals the error of the original weight) and the tail check of the
+// frozen codebook. Printed once at the end, worst layers first.
+struct W4A8Report {
+    struct Layer {
+        std::string name;
+        double rel_error;
+        double kurtosis;
+    };
+    std::mutex mutex;
+    std::vector<Layer> layers;
+};
+
+static constexpr double W4A8_WARN_ERROR    = 0.10;
+static constexpr double W4A8_GATE_KURTOSIS = -0.1;
+
+static void log_w4a8_report(W4A8Report& report) {
+    if (report.layers.empty()) {
+        return;
+    }
+    std::sort(report.layers.begin(), report.layers.end(), [](const auto& a, const auto& b) { return a.rel_error > b.rel_error; });
+    double sum = 0;
+    size_t warned = 0, heavy = 0;
+    for (const auto& layer : report.layers) {
+        sum += layer.rel_error;
+        warned += layer.rel_error >= W4A8_WARN_ERROR ? 1 : 0;
+        heavy += layer.kurtosis > W4A8_GATE_KURTOSIS ? 1 : 0;
+    }
+    LOG_INFO("W4A8: %zu layers, relative error mean %.2f %%, worst %.2f %%", report.layers.size(),
+             100.0 * sum / report.layers.size(), 100.0 * report.layers.front().rel_error);
+    for (size_t i = 0; i < std::min<size_t>(8, report.layers.size()); i++) {
+        const auto& layer = report.layers[i];
+        LOG_INFO("W4A8 worst %zu: %s  error %.2f %%  excess kurtosis %.2f", i + 1, layer.name.c_str(),
+                 100.0 * layer.rel_error, layer.kurtosis);
+    }
+    if (warned > 0) {
+        LOG_WARN("W4A8: %zu layers above %.0f %% relative error; keep them out with --tensor-type-rules \"<regex>=i8\"",
+                 warned, 100.0 * W4A8_WARN_ERROR);
+    }
+    if (heavy > 0) {
+        LOG_WARN("W4A8: %zu layers have heavy-tailed groups (excess kurtosis above %.1f); comfy-kitchen would fit a codebook "
+                 "for them, this writer keeps the frozen one",
+                 heavy, W4A8_GATE_KURTOSIS);
+    }
+}
+
+// Quantizes the F32 rows in `job.data` and writes the five tensors of one W4A8 weight.
+static bool write_w4a8_export(const StreamingModelWriter& writer,
+                              std::ostream& output,
+                              TensorExportJob& job,
+                              W4A8Report& report,
+                              std::string* error) {
+    const TensorExportInfo& info = job.info;
+    const int64_t width          = info.storage.ne[0];
+    const int64_t rows           = info.storage.ne[1];
+    std::vector<uint8_t> packed(static_cast<size_t>(width * rows / 2));
+    std::vector<uint8_t> s_rel(static_cast<size_t>(width / W4A8_GROUP * rows));
+    std::vector<float> s_channel(static_cast<size_t>(rows));
+    W4A8LayerStats stats;
+    if (!quantize_w4a8_rows(reinterpret_cast<float*>(job.data.data()), rows, width, info.convrot_group,
+                            packed.data(), s_rel.data(), s_channel.data(), stats)) {
+        *error = "tensor '" + info.storage.name + "' has a non-finite value; W4A8 needs finite weights";
+        return false;
+    }
+    const double mean     = stats.m1 / stats.count;
+    const double variance = stats.m2 / stats.count - mean * mean;
+    const double fourth   = stats.m4 / stats.count - 4 * mean * stats.m3 / stats.count +
+                          6 * mean * mean * stats.m2 / stats.count - 3 * mean * mean * mean * mean;
+    W4A8Report::Layer layer;
+    layer.name      = info.storage.name;
+    layer.rel_error = stats.norm_sq > 0 ? std::sqrt(stats.error_sq / stats.norm_sq) : 0.0;
+    layer.kurtosis  = variance > 0 ? fourth / (variance * variance) - 3.0 : 0.0;
+    if (layer.rel_error >= W4A8_WARN_ERROR) {
+        LOG_WARN("W4A8 %s: relative error %.2f %% is above %.0f %%", layer.name.c_str(), 100.0 * layer.rel_error,
+                 100.0 * W4A8_WARN_ERROR);
+    }
+    {
+        std::lock_guard<std::mutex> lock(report.mutex);
+        report.layers.push_back(std::move(layer));
+    }
+    const std::string marker = w4a8_marker_json();
+    return writer.write_tensor(output, info.plan_index, packed.data(), packed.size(), error) &&
+           writer.write_tensor(output, info.plan_index + 1, reinterpret_cast<const uint8_t*>(W4A8_CODEBOOK), sizeof(W4A8_CODEBOOK), error) &&
+           writer.write_tensor(output, info.plan_index + 2, reinterpret_cast<const uint8_t*>(s_channel.data()),
+                               s_channel.size() * sizeof(float), error) &&
+           writer.write_tensor(output, info.plan_index + 3, s_rel.data(), s_rel.size(), error) &&
+           writer.write_tensor(output, info.plan_index + 4, reinterpret_cast<const uint8_t*>(marker.data()), marker.size(), error);
+}
+
 static bool stream_tensor_data(ModelLoader& model_loader,
                                const std::string& output_path,
                                const std::vector<TensorExportInfo>& tensors,
@@ -385,6 +695,7 @@ static bool stream_tensor_data(ModelLoader& model_loader,
     const size_t memory_budget = 1024ull * 1024ull * 1024ull;
     size_t reserved_bytes      = 0;
 
+    W4A8Report w4a8_report;
     std::mutex work_mutex;
     std::mutex progress_mutex;
     std::condition_variable memory_cv;
@@ -464,7 +775,9 @@ static bool stream_tensor_data(ModelLoader& model_loader,
                 }
 
                 std::string write_error;
-                const bool written = job.info.is_int8()
+                const bool written = job.info.w4a8
+                                         ? write_w4a8_export(writer, output_file, job, w4a8_report, &write_error)
+                                     : job.info.is_int8()
                                          ? write_int8_export(writer, output_file, job, &write_error)
                                          : writer.write_tensor(output_file,
                                                                job.info.plan_index,
@@ -502,6 +815,7 @@ static bool stream_tensor_data(ModelLoader& model_loader,
         }
         return false;
     }
+    log_w4a8_report(w4a8_report);
     LOG_INFO("streaming conversion completed, taking %.2fs", (ggml_time_ms() - start_time) / 1000.f);
     return true;
 }
@@ -546,14 +860,15 @@ static bool export_loaded_model(ModelLoader& model_loader,
                                 const std::map<std::string, ggml_tensor*>* mem = nullptr) {
     ggml_type type             = sd_type_to_ggml_type(output_type);
     bool output_is_safetensors = ends_with(output_path, ".safetensors");
-    TensorTypeRules type_rules = parse_export_tensor_type_rules(SAFE_STR(tensor_type_rules));
+    bool default_w4a8          = false;
+    TensorTypeRules type_rules = parse_export_tensor_type_rules(SAFE_STR(tensor_type_rules), &default_w4a8);
 
     std::vector<TensorExportInfo> tensors;
-    bool success = collect_tensors_for_export(model_loader, type, type_rules, tensors);
+    bool success = collect_tensors_for_export(model_loader, type, type_rules, default_w4a8, tensors);
     std::string error;
     if (success && !output_is_safetensors &&
         std::any_of(tensors.begin(), tensors.end(), [](const TensorExportInfo& info) { return info.is_int8(); })) {
-        error   = "INT8 ConvRot (--type i8) is a safetensors format: give an output path ending in .safetensors";
+        error   = "INT8 ConvRot and W4A8 (--type i8, --type w4a8) are safetensors formats: give an output path ending in .safetensors";
         success = false;
     }
     if (success) {

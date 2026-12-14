@@ -320,6 +320,10 @@ void parse_args(int argc, const char** argv, SDCliParams& cli_params, SDContextP
     }
 
     bool valid = cli_params.resolve_and_validate();
+    if (valid && ctx_params.convert_w4a8 && cli_params.mode != CONVERT) {
+        LOG_ERROR("error: --type w4a8 is only valid with -M convert");
+        valid = false;
+    }
     if (valid && cli_params.mode != METADATA && cli_params.mode != DGL) {
         valid = ctx_params.resolve_and_validate(cli_params.mode) &&
                 gen_params.resolve_and_validate(cli_params.mode,
@@ -635,6 +639,11 @@ int main(int argc, const char* argv[]) {
             loras.push_back({true, multiplier, path.c_str()});
         }
 
+        // `=w4a8` is the item that turns convert's default INT8 type into W4A8 (src/convert.cpp).
+        std::string convert_rules = ctx_params.tensor_type_rules;
+        if (ctx_params.convert_w4a8) {
+            convert_rules += convert_rules.empty() ? "=w4a8" : ",=w4a8";
+        }
         bool success = convert_with_components(ctx_params.model_path.c_str(),
                                                ctx_params.clip_l_path.c_str(),
                                                ctx_params.clip_g_path.c_str(),
@@ -643,7 +652,7 @@ int main(int argc, const char* argv[]) {
                                                ctx_params.vae_path.c_str(),
                                                cli_params.output_path.c_str(),
                                                ctx_params.wtype,
-                                               ctx_params.tensor_type_rules.c_str(),
+                                               convert_rules.c_str(),
                                                cli_params.convert_name,
                                                ctx_params.n_threads.value_or(0),
                                                loras.empty() ? nullptr : loras.data(),

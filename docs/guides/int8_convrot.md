@@ -239,6 +239,41 @@ Measured with Qwen Image 2.1: converting Comfy-Org's
 one, scales within 2.4e-7 relative, every other tensor and marker byte-identical);
 the conversion takes about 40 s on an Apple M5.
 
+## Writing W4A8 with `-M convert`
+
+`sd-cli -M convert --type w4a8` (alias `asym_w4a8_int8`) writes ComfyUI's
+`asym_w4a8_int8` format (see "Packed INT4 convrot") from a floating-point checkpoint:
+
+```sh
+./bin/sd-cli -M convert -m qwen_image_2.1_bf16.safetensors -o qwen_image_2.1_w4a8.safetensors --type w4a8
+```
+
+- The output must be `.safetensors`. Layer selection is the one of `--type i8`: linear
+  weights inside the repeated blocks, norms excluded. Of those, a weight whose input
+  width is a multiple of 256 and whose output width is at least 64 becomes W4A8; the
+  others are written as INT8 (ConvRot where the width allows it), so one file can hold both.
+  `--tensor-type-rules "<regex>=i8"` keeps further layers INT8 (for example `to_v` and
+  the MLP output projection, the layers that lose most), a rule with a float type keeps a
+  layer unquantized; the first matching rule wins.
+- Per weight the file holds `.weight` (I8 `[out, in/2]`, two codes per byte, even column in
+  the low nibble), `.weight_codebook` (F32 `[16]`), `.weight_s_channel` (F32 `[out]`),
+  `.weight_s_rel` (F8_E4M3 `[out, in/16]`) and the U8 `.comfy_quant` marker
+  `{"format": "asym_w4a8_int8", "group_size": 16, "convrot": true, "convrot_groupsize": 256}`.
+- Recipe, after comfy-kitchen's `quantize_w4a8_int8_weight` (Apache-2.0), in F32: the
+  runtime's H256 rotation; per group of 16 the amax scale and the nearest level of the
+  frozen Lloyd-Max codebook (the 16 values comfy-kitchen ships); two ALS refinements of
+  the group scale; the row scale `s_channel = max|decoded| / 127`; `s_rel = group scale /
+  s_channel` stored as float8_e4m3fn; finally each value is assigned to the nearest INT8
+  level the runtime will decode (`round(codebook * s_rel)`), which cancels the coarse
+  float8 rounding of `s_rel`.
+- The log lists the relative error of every layer in the rotated space (equal to the
+  error of the original weight, the rotation is orthogonal), the 8 worst layers, a warning
+  at 10 % or more, and the excess kurtosis of the group-normalized weights. comfy-kitchen
+  fits a codebook per tensor when that kurtosis exceeds -0.1; this writer always writes
+  the frozen table and only warns. Gaussian layers sit near -0.5 and 7 % error.
+- Non-finite weights abort the conversion naming the tensor. Memory use is that of the
+  INT8 writer (the F32 rows of the tensors in flight plus the smaller packed output).
+
 ## Example
 
 ComfyUI INT8 convrot safetensors can be passed to `--diffusion-model` without conversion:

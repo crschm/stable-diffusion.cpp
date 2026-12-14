@@ -151,6 +151,7 @@ struct SDContextParams {
     std::string photo_maker_path;
     std::string pulid_weights_path;
     sd_type_t wtype = SD_TYPE_COUNT;
+    bool convert_w4a8 = false;  // --type w4a8: -M convert writes W4A8 where it would write INT8
     std::string tensor_type_rules;
     std::string lora_model_dir = ".";
     std::string hires_upscalers_dir;
