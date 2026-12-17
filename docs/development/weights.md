@@ -203,6 +203,11 @@ use the same `weights::Request` to build the snapshot, so the segmentation
 decision and the executed reclaim follow one rule set. Reload bytes use the device allocation size,
 including padding and alignment.
 
+A file mapping that a device reads in place is a storage allocation like any
+other. It counts with the bytes of its weights and is always released, never
+moved, since the file already backs it. Its weights own the device buffer, the
+loader only finds it again (`DeviceMmapRange`).
+
 Device order:
 
 1. Superseded device originals of merged weights.

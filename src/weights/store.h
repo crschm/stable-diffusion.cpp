@@ -1,6 +1,7 @@
 #ifndef __SD_WEIGHTS_STORE_H__
 #define __SD_WEIGHTS_STORE_H__
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -140,6 +141,20 @@ namespace sd::weights {
         std::vector<TensorState*> states;
         bool shared = false;
         HostPin pin;
+
+        // Weights read in place from a file mapping that their compute device wraps in buffers.
+        bool device_mapped() const {
+            return !buffer && !mmap_tensor_stores.empty() &&
+                   !ggml_backend_buffer_is_host(mmap_tensor_stores.front().mmbuffer.get());
+        }
+        // The buffer that identifies the block to reclaim; a device mapping can have more of them.
+        ggml_backend_buffer_t reclaim_buffer() const {
+            return device_mapped() ? mmap_tensor_stores.front().mmbuffer.get() : buffer;
+        }
+        bool holds(ggml_backend_buffer_t other) const {
+            return other && (other == buffer || std::any_of(mmap_tensor_stores.begin(), mmap_tensor_stores.end(),
+                                                            [other](const auto& store) { return store.mmbuffer.get() == other; }));
+        }
     };
 
     inline HostPin* TensorState::host_pin(const CachedLoraWeight* merged) const {

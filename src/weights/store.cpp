@@ -227,7 +227,7 @@ namespace sd::weights {
             // so eviction of that copy leaves the tensor unloaded.
             for (const auto& staging : compute_staging_blocks_) {
                 for (const auto& [_, original] : staging->staged_tensors) {
-                    if (original && original->buffer == block.buffer) {
+                    if (original && block.holds(original->buffer)) {
                         original->buffer = nullptr;
                         original->data   = nullptr;
                         original->extra  = nullptr;

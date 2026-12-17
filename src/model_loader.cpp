@@ -1010,14 +1010,16 @@ size_t ModelLoader::mmap_required_alignment(ggml_type type, bool device_buffer) 
     return ggml_is_quantized(type) ? 4 : ggml_type_size(type);
 }
 
-static const DeviceMmapRange* find_device_range(const ModelFileData& fdata, ggml_backend_dev_t device, size_t offset, size_t size) {
+static std::shared_ptr<struct ggml_backend_buffer> find_device_range(const ModelFileData& fdata, ggml_backend_dev_t device, size_t offset, size_t size) {
     auto ranges = fdata.device_mmap_ranges.find(device);
     if (ranges == fdata.device_mmap_ranges.end()) {
         return nullptr;
     }
     for (const auto& range : ranges->second) {
         if (offset >= range.first && offset + size <= range.last) {
-            return &range;
+            if (auto buffer = range.buffer.lock()) {
+                return buffer;
+            }
         }
     }
     return nullptr;
@@ -1025,10 +1027,17 @@ static const DeviceMmapRange* find_device_range(const ModelFileData& fdata, ggml
 
 // Wraps the parts of the file that hold these tensors in device buffers. A device buffer makes
 // everything it covers resident on that device, so the tensors in between, which are copied or
-// belong to another component, are left out.
-static void map_device_ranges(ModelFileData& fdata,
-                              ggml_backend_dev_t device,
-                              const std::vector<std::pair<const TensorStorage*, ggml_tensor*>>& tensors) {
+// belong to another component, are left out. Returns the new buffers, which the caller keeps until
+// the tensors own them.
+static std::vector<std::shared_ptr<struct ggml_backend_buffer>> map_device_ranges(
+    ModelFileData& fdata,
+    ggml_backend_dev_t device,
+    const std::vector<std::pair<const TensorStorage*, ggml_tensor*>>& tensors) {
+    std::vector<std::shared_ptr<struct ggml_backend_buffer>> buffers;
+    auto& device_ranges = fdata.device_mmap_ranges[device];
+    device_ranges.erase(std::remove_if(device_ranges.begin(), device_ranges.end(),
+                                       [](const DeviceMmapRange& range) { return range.buffer.expired(); }),
+                        device_ranges.end());
     struct Range {
         size_t first;
         size_t last;
@@ -1043,7 +1052,7 @@ static void map_device_ranges(ModelFileData& fdata,
         }
     }
     if (ranges.empty()) {
-        return;
+        return buffers;
     }
     std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.first < b.first; });
 
@@ -1072,8 +1081,8 @@ static void map_device_ranges(ModelFileData& fdata,
                      ggml_backend_dev_name(device), (range.last - range.first) / (1024.0 * 1024.0), fdata.path.c_str());
             break;
         }
-        fdata.device_mmap_ranges[device].push_back(
-            {range.first, range.last, std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free)});
+        buffers.emplace_back(buf, ggml_backend_buffer_free);
+        device_ranges.push_back({range.first, range.last, buffers.back()});
         mapped_bytes += range.last - range.first;
         mapped_count++;
     }
@@ -1082,6 +1091,7 @@ static void map_device_ranges(ModelFileData& fdata,
                  mapped_bytes / (1024.0 * 1024.0), fdata.mmapped->size() / (1024.0 * 1024.0),
                  fdata.path.c_str(), mapped_count, ggml_backend_dev_name(device));
     }
+    return buffers;
 }
 
 std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggml_tensor*>& tensors,
@@ -1174,8 +1184,9 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
                      misaligned_tensors, fdata.path.c_str());
         }
 
+        std::vector<std::shared_ptr<struct ggml_backend_buffer>> new_buffers;
         if (device != nullptr) {
-            map_device_ranges(fdata, device, mappable);
+            new_buffers = map_device_ranges(fdata, device, mappable);
         }
 
         std::set<ggml_backend_buffer_t> used_buffers;
@@ -1183,12 +1194,11 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
             const size_t tensor_size                           = tensor_storage->nbytes();
             std::shared_ptr<struct ggml_backend_buffer> buffer = fdata.mmbuffer;
             if (device != nullptr) {
-                const DeviceMmapRange* range = find_device_range(fdata, device, tensor_storage->offset, tensor_size);
-                if (range == nullptr) {
+                buffer = find_device_range(fdata, device, tensor_storage->offset, tensor_size);
+                if (buffer == nullptr) {
                     // let load_tensors copy it
                     continue;
                 }
-                buffer = range->buffer;
             }
             dst_tensor->buffer = buffer.get();
             dst_tensor->data   = static_cast<uint8_t*>(fdata.mmapped->writable_data()) + tensor_storage->offset;
@@ -1221,7 +1231,9 @@ std::vector<ggml_backend_buffer_t> ModelLoader::get_device_mmap_buffers() const 
     for (const auto& fdata : file_data) {
         for (const auto& entry : fdata.device_mmap_ranges) {
             for (const auto& range : entry.second) {
-                buffers.push_back(range.buffer.get());
+                if (auto buffer = range.buffer.lock()) {
+                    buffers.push_back(buffer.get());
+                }
             }
         }
     }
@@ -1233,7 +1245,7 @@ static bool file_has_mmap_buffer(const ModelFileData& file, ggml_backend_buffer_
                       std::any_of(file.device_mmap_ranges.begin(), file.device_mmap_ranges.end(),
                                   [buffer](const auto& entry) {
                                       return std::any_of(entry.second.begin(), entry.second.end(),
-                                                         [buffer](const auto& range) { return range.buffer.get() == buffer; });
+                                                         [buffer](const auto& range) { return range.buffer.lock().get() == buffer; });
                                   }));
 }
 

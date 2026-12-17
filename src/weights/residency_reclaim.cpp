@@ -66,12 +66,17 @@ namespace sd::weights {
             snapshot.allocations.push_back(std::move(allocation));
         }
         for (const auto& block : store_.storage_blocks()) {
-            const auto id = reinterpret_cast<uintptr_t>(block->buffer);
-            if (!in_tier(block->buffer) || block->states.empty() || (pins && !pins->count(id)))
+            const bool mapped = block->device_mapped();
+            const auto buffer = block->reclaim_buffer();
+            const auto id     = reinterpret_cast<uintptr_t>(buffer);
+            if (!in_tier(buffer) || block->states.empty() || (pins && !pins->count(id)))
                 continue;
-            Allocation allocation{id, tier, AllocationKind::Storage, ggml_backend_buffer_get_size(block->buffer)};
-            // Loader-retained mappings cannot be reclaimed by freeing a device block.
-            allocation.fixed = !host && !block->mmap_tensor_stores.empty();
+            Allocation allocation{id, tier, AllocationKind::Storage, mapped ? 0 : ggml_backend_buffer_get_size(buffer)};
+            // Blocks can share a mapped buffer, so a mapping counts with its weights.
+            if (mapped) {
+                for (const auto* state : block->states)
+                    allocation.bytes += state ? ggml_nbytes(state->tensor) : 0;
+            }
             // A block still being filled holds no copy yet; it stays until its read completes or rolls back.
             allocation.fixed |= std::any_of(block->states.begin(), block->states.end(),
                                             [&](const TensorState* state) { return state && state->storage_copy() != block.get(); });
@@ -97,7 +102,8 @@ namespace sd::weights {
                                               state->pin_count() == 0 && !plan.required.count(copy.weight);
                     copy.superseded         = adapter || (needs_lora_staging(*state) && (state->staged() || state->pin_count() == 0));
                     copy.leased             = copy.leased || (state->staged() && !copy.superseded);
-                    copy.has_lower_location = next_residency_backend(*state, state->params_backend()) != nullptr;
+                    // A mapping is already backed by its file, a copy in RAM would only add memory.
+                    copy.has_lower_location = !mapped && next_residency_backend(*state, state->params_backend()) != nullptr;
                     if (!copy.has_lower_location && !state->staged() && preserves_batch_merge(*state))
                         copy.movable = false;
                     // The reload allocates with the device's padding and alignment.
@@ -509,7 +515,7 @@ namespace sd::weights {
             return true;
         }
         for (auto it = store_.storage_blocks().begin(); it != store_.storage_blocks().end(); ++it) {
-            if ((*it)->buffer != block.buffer)
+            if ((*it)->reclaim_buffer() != block.buffer)
                 continue;
             LOG_DEBUG("weight residency evicted %.2f MiB of weight storage on %s",
                       block.bytes / (1024.0 * 1024.0), ggml_backend_name(block.backend));
@@ -526,10 +532,10 @@ namespace sd::weights {
                     return false;
                 const bool merge_sources = std::any_of((*it)->states.begin(), (*it)->states.end(),
                                                        [](const auto* state) { return state->staged(); });
-                if (!ggml_backend_buffer_is_host((*it)->buffer))
+                if (!ggml_backend_buffer_is_host(block.buffer))
                     LOG_VERBOSE("weight residency released %.2f MiB of weights from %s; they reload from the model file",
                                 block.bytes / (1024.0 * 1024.0), ggml_backend_name(block.backend));
-                store_.release_storage(it->get(), merge_sources || !ggml_backend_buffer_is_host((*it)->buffer));
+                store_.release_storage(it->get(), merge_sources || !ggml_backend_buffer_is_host(block.buffer));
                 return true;
             }
             std::vector<TensorState*> keep;

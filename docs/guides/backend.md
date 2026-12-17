@@ -183,9 +183,10 @@ their current free memory does not leave room for the layout. Required
 allocations within the configured VRAM limit are attempted if the
 estimate still falls short. The warning includes the estimated budget and the
 tracked weight and runtime allocations.
-With `--mmap`, device-backed mappings count toward these budgets at their full
-mapped-file size, once per device buffer even when multiple parameter blocks
-share it. Mappings retained in the loader cache continue to count.
+With `--mmap`, device-backed mappings count toward these budgets with the part of
+the file they cover, once per device buffer even when multiple parameter blocks
+share it. Reclaim can unmap them: a model larger than the budget maps its
+segments again when they run.
 
 Auto-fit plans with whole-component weight sizes and a compute reserve of
 2 GiB for `diffusion` and `te` and 1 GiB for other components. Components keep

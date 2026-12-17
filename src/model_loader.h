@@ -23,11 +23,12 @@ void convert_tensor(void* src,
 
 class MmapWrapper;
 
-// Part of a mapped file, as offsets [first, last), wrapped by a device buffer.
+// Part of a mapped file, as offsets [first, last), wrapped by a device buffer. The weights read through it own the
+// buffer (MmapTensorStore), so it leaves the device with the last of them.
 struct DeviceMmapRange {
     size_t first = 0;
     size_t last  = 0;
-    std::shared_ptr<struct ggml_backend_buffer> buffer;
+    std::weak_ptr<struct ggml_backend_buffer> buffer;
 };
 
 struct ModelFileData {

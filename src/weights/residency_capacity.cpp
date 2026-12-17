@@ -339,7 +339,6 @@ namespace sd::weights {
             total_size               = buffer_size > SIZE_MAX - total_size ? SIZE_MAX : total_size + buffer_size;
         };
 
-        // The loader may retain device mappings after their parameter blocks are released.
         for (const auto* resource : resources_) {
             for (auto buffer : resource->model_loader_.get_device_mmap_buffers())
                 add_buffer(buffer);
