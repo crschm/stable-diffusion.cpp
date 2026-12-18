@@ -223,18 +223,18 @@ static bool quantize_int8_rows(float* values,
         sd_ggml_rotate_convrot(w, width, convrot_group);
         float amax = 0.f;
         for (int64_t i = 0; i < width; i++) {
+            // std::max drops a NaN, and the rotation spreads one over the whole row: check every value.
+            if (!std::isfinite(w[i])) {
+                return false;
+            }
             amax = std::max(amax, std::fabs(w[i]));
         }
         const float scale = amax / 127.f;
-        if (!std::isfinite(scale)) {
-            return false;
-        }
-        scales[row] = scale;
-        int8_t* q   = quant + row * width;
+        scales[row]       = scale;
+        int8_t* q         = quant + row * width;
         for (int64_t i = 0; i < width; i++) {
-            // NaN fails both comparisons of std::clamp; it becomes 0 instead of an undefined cast.
             const float v = scale == 0.f ? 0.f : std::nearbyint(w[i] / scale);
-            q[i]          = std::isnan(v) ? 0 : static_cast<int8_t>(std::clamp(v, -127.f, 127.f));
+            q[i]          = static_cast<int8_t>(std::clamp(v, -127.f, 127.f));
         }
     }
     return true;
